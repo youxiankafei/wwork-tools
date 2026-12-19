@@ -39,6 +39,128 @@ test('buddy travel preset waits 15-60s per active account and skips settled acco
   assert.equal(await state.get('account', 'b', 'catSettledDay'), '2026-12-20');
 });
 
+function defaultTravelResponse(req) {
+  if (req.url.endsWith('/buddy/info')) return { ok: true, status: 200, json: { code: 0, data: { buddy: { instance_id: 1 } } } };
+  if (req.url.includes('/travel/status')) return { ok: true, status: 200, json: { code: 0, data: { state: 'idle', daily_limit_reached: true } } };
+  return { ok: true, status: 200, json: { code: 0, data: {} } };
+}
+
+function travelHarness(accounts, options = {}) {
+  const stateData = {};
+  const state = createTaskState('daily-growth-and-buddy', () => stateData, () => {});
+  const sleeps = [];
+  const travelRequests = [];
+  const run = (now, overrides = {}) => automation.executeTask(automation.validateTask(travel()), {
+    now,
+    sleep: async (ms) => sleeps.push(ms),
+    random: options.random || (() => 0.5),
+    listAccounts: async () => accounts,
+    httpRequest: async (req, account) => {
+      if (req.url.includes('/travel/')) travelRequests.push(account.uid + ':' + req.method + ' ' + req.url.split('/activity/growth/buddy')[1]);
+      return options.http ? options.http(req, account) : defaultTravelResponse(req);
+    },
+    getState: state.get,
+    setState: state.set,
+    ...overrides,
+  });
+  return { run, state, sleeps, travelRequests };
+}
+
+test('buddy travel random wait bounds and serial order per active account', async () => {
+  for (const [value, expected] of [[0, 15000], [0.999999, 60000]]) {
+    const h = travelHarness([{ uid: 'a' }, { uid: 'b' }], { random: () => value });
+    await h.run(new Date(2026, 11, 20, 8, 0, 0, 0).getTime());
+    assert.deepEqual(h.sleeps, [expected, expected]);
+    assert.deepEqual(h.travelRequests, ['a:GET /travel/status', 'b:GET /travel/status']);
+  }
+  const events = [];
+  const h = travelHarness([{ uid: 'a' }, { uid: 'b' }]);
+  await h.run(new Date(2026, 11, 20, 8, 0, 0, 0).getTime(), {
+    sleep: async (ms) => events.push('sleep:' + ms),
+    httpRequest: async (req, account) => {
+      if (req.url.includes('/travel/')) events.push('travel:' + account.uid);
+      return defaultTravelResponse(req);
+    },
+  });
+  assert.deepEqual(events, ['sleep:37500', 'travel:a', 'sleep:37500', 'travel:b']);
+});
+
+test('buddy travel settled account skips wait and travel requests on later same-day runs', async () => {
+  const h = travelHarness([{ uid: 'a' }]);
+  await h.run(new Date(2026, 11, 20, 8, 0, 0, 0).getTime());
+  assert.deepEqual(h.sleeps, [37500]);
+  assert.equal(h.travelRequests.length, 1);
+  assert.equal(await h.state.get('account', 'a', 'catSettledDay'), '2026-12-20');
+
+  await h.run(new Date(2026, 11, 20, 8, 10, 0, 0).getTime());
+  assert.deepEqual(h.sleeps, [37500]);
+  assert.equal(h.travelRequests.length, 1);
+});
+
+test('buddy travel arrived state claims reward before settling for the day', async () => {
+  let statusCalls = 0;
+  const h = travelHarness([{ uid: 'a' }], {
+    http: (req) => {
+      if (req.url.includes('/travel/status')) {
+        statusCalls++;
+        return { ok: true, status: 200, json: { code: 0, data: { state: statusCalls === 1 ? 'arrived' : 'idle', daily_limit_reached: true } } };
+      }
+      if (req.url.includes('/travel/claim')) return { ok: true, status: 200, json: { code: 0, data: {} } };
+      return defaultTravelResponse(req);
+    },
+  });
+  await h.run(new Date(2026, 11, 20, 8, 0, 0, 0).getTime());
+  assert.equal(statusCalls, 2);
+  assert.deepEqual(h.sleeps, [37500]);
+  assert.deepEqual(h.travelRequests, ['a:GET /travel/status', 'a:POST /travel/claim', 'a:GET /travel/status']);
+  assert.equal(await h.state.get('account', 'a', 'catSettledDay'), '2026-12-20');
+});
+
+test('buddy travel idle account departs with the first available location', async () => {
+  const h = travelHarness([{ uid: 'a' }], {
+    http: (req) => {
+      if (req.url.includes('/travel/status')) return { ok: true, status: 200, json: { code: 0, data: { state: 'idle', daily_limit_reached: false } } };
+      if (req.url.includes('/travel/config')) return { ok: true, status: 200, json: { code: 0, data: { locations: [{ id: 'loc-1' }] } } };
+      if (req.url.includes('/travel/depart')) return { ok: true, status: 200, json: { code: 0, data: {} } };
+      return defaultTravelResponse(req);
+    },
+  });
+  await h.run(new Date(2026, 11, 20, 8, 0, 0, 0).getTime());
+  assert.deepEqual(h.sleeps, [37500]);
+  assert.deepEqual(h.travelRequests, [
+    'a:GET /travel/status',
+    'a:GET /travel/config',
+    'a:POST /travel/depart',
+  ]);
+  assert.equal(await h.state.get('account', 'a', 'catSettledDay'), undefined);
+});
+
+test('buddy travel failure on one account continues to the next and rejects at the end', async () => {
+  const h = travelHarness([{ uid: 'a' }, { uid: 'b' }], {
+    http: (req, account) => {
+      if (account.uid === 'a' && req.url.includes('/travel/status')) return { ok: true, status: 200, json: { code: 500, data: {} } };
+      return defaultTravelResponse(req);
+    },
+  });
+  await assert.rejects(() => h.run(new Date(2026, 11, 20, 8, 0, 0, 0).getTime()), /部分账号 Buddy 操作失败/);
+  assert.deepEqual(h.sleeps, [37500, 37500]);
+  assert.deepEqual(h.travelRequests, ['a:GET /travel/status', 'b:GET /travel/status']);
+  assert.equal(await h.state.get('account', 'b', 'catSettledDay'), '2026-12-20');
+});
+
+test('buddy travel accounts without a buddy skip wait and travel requests', async () => {
+  const h = travelHarness([{ uid: 'a' }], {
+    http: (req) => {
+      if (req.url.endsWith('/buddy/info')) return { ok: true, status: 200, json: { code: 0, data: { buddy: null } } };
+      if (req.url.endsWith('/buddy/list')) return { ok: true, status: 200, json: { code: 0, data: { buddies: [] } } };
+      return defaultTravelResponse(req);
+    },
+  });
+  await h.run(new Date(2026, 11, 20, 8, 0, 0, 0).getTime());
+  assert.deepEqual(h.sleeps, []);
+  assert.deepEqual(h.travelRequests, []);
+});
+
 test('revisioned buddy travel preset upgrades existing task without changing schedule', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-travel-upgrade-'));
   try {
