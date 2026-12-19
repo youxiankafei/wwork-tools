@@ -62,7 +62,7 @@ const {
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
 } = require('./windows-process-boundary.js');
-const DAEMON_PRIVILEGE = process.platform === 'win32'
+const DAEMON_PRIVILEGE = process.platform === 'win32' && !PROBE_CLIENT_RUNNING
   ? (process.env.WBSWITCH_NATIVE_LAUNCHER === '1'
     ? detectNativeWindowsPrivilege(path.resolve(__dirname, '..'), process.env.WBSWITCH_PROFILE || 'workbuddy-cn')
     : detectWindowsPrivilege())

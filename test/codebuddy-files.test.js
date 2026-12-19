@@ -236,8 +236,8 @@ test('moving a body clears dead symlinks but never follows or deletes links that
   assert.equal(fs.lstatSync(dead).isSymbolicLink(),false,'断链必须被清掉，正文才能落位');
   assert.equal(files.hasBody('user-b','source','/fixture'),true);
 
-  // 指向数据根之外的链接：即使目标不存在也必须保留并被拒绝
-  const outside=path.join(root,'user-a','CodeBuddyIDE','user-a','history',ws,'escape');
+  // 指向数据根之外的链接：放在被遍历的正文目录内，即使目标不存在也必须保留并被拒绝
+  const outside=path.join(root,'user-b','CodeBuddyIDE','user-b','history',ws,'source','escape');
   try { fs.symlinkSync(path.join(os.tmpdir(),'codedaddy-outside-'+crypto.randomUUID()),outside,'dir'); }
   catch(error) { return; }
   assert.throws(()=>files.snapshot(null,'source'),/符号链接/);

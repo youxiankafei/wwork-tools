@@ -133,7 +133,7 @@ test('CodeBuddy relaunch helpers accept only the matching installation, includin
     ['relaunch-with-cdp.sh', 'is_workbuddy_cdp', '/Applications/CodeBuddy CN.app/Contents/MacOS/Electron', '/Applications/CodeBuddy%20CN.app/Contents/Resources/app/agentManager.html', '/Applications/CodeBuddy.app/Contents/Resources/app/agentManager.html'],
     ['relaunch-with-cdp-linux.sh', 'is_profile_cdp', '/opt/CodeBuddy CN/codebuddy', '/opt/CodeBuddy%20CN/resources/app/agentManager.html', '/opt/CodeBuddy/resources/app/agentManager.html'],
   ]) {
-    const source = fs.readFileSync(path.join(__dirname, '../scripts', file), 'utf8');
+    const source = fs.readFileSync(path.join(__dirname, '../scripts', file), 'utf8').replace(/\r\n/g, '\n');
     const fn = source.slice(source.indexOf(name + '() {')).split('\n}\n')[0] + '\n}';
     for (const [url, expected] of [[own, 0], [sibling, 1]]) {
       const shell = `PROFILE=codebuddy-cn\nAPP_BIN='${binary}'\nAPP_NAME='CodeBuddy CN'\ncurl() { printf '%s' '${JSON.stringify([{url}])}'; }\ncurl_local() { curl; }\n${fn}\n${name} 9224`;

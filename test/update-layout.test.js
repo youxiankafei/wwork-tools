@@ -777,6 +777,7 @@ test('WorkDaddy AI branding preserves CRLF in Windows command files', { skip: pr
       encoding: 'utf8',
       timeout: 10000,
       windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1' },
     });
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stdout + result.stderr);
