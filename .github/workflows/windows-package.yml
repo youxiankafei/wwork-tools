@@ -48,6 +48,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path scripts/node_modules | Out-Null
           Copy-Item -Recurse -Force (Join-Path $tmp 'node_modules/ws') scripts/node_modules/ws
 
+      - name: Run tests
+        run: node test/run-tests.js
+
       - name: Install Inno Setup 6
         shell: pwsh
         run: |
