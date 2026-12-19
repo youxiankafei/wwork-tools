@@ -1,0 +1,108 @@
+name: Windows Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version x.y.z (empty: use DAEMON_VERSION from scripts/daemon.js)"
+        required: false
+        default: ""
+        type: string
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Prepare ws dependency
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP 'ws-prep'
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Push-Location $tmp
+          npm init -y | Out-Null
+          npm install ws --no-audit --no-fund | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path scripts/node_modules | Out-Null
+          Copy-Item -Recurse -Force (Join-Path $tmp 'node_modules/ws') scripts/node_modules/ws
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $v = ([string]$env:INPUT_VERSION).Trim()
+          if (-not $v -and $env:REF_TYPE -eq 'tag') { $v = $env:REF_NAME.TrimStart('v') }
+          if (-not $v) {
+            $src = Get-Content scripts/daemon.js -Raw -Encoding UTF8
+            $m = [regex]::Match($src, "const DAEMON_VERSION = '([^']+)'")
+            if ($m.Success) { $v = $m.Groups[1].Value }
+          }
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: '$v'" }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Windows packages
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $python = (Get-Command python -ErrorAction Stop).Source
+          $go = (Get-Command go -ErrorAction Stop).Source
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $iscc) { throw 'Inno Setup 6 ISCC.exe not found' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-release.ps1 `
+            -Version $env:BUILD_VERSION `
+            -PythonPath $python `
+            -GoPath $go `
+            -IsccPath $iscc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WorkDaddy-Windows-${{ steps.version.outputs.version }}
+          if-no-files-found: error
+          path: |
+            release/windows/*-Setup-*.exe
+            release/windows/*-Portable-*.zip

@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 3,
+  "id": "cleanup-old-sessions",
+  "revision": 5,
+  "upgradeFromContentHashes": [
+    "b660a110a6e92a2fbbd30377994991b33a2f0b9a0041246863b7d429e32a619f",
+    "03ce95467ce3211f7b261982a82b02ee3f65d47af20cb26480e905492cf39dbd",
+    "9ab061ef3d78b23d1644c246459b1cda5607d277d97fbf3ff200ade876a83572",
+    "c2652e1ed0f230a2bb2f55a757009dc34ce204aa9e580c9e6b2a3b593d35895f"
+  ],
+  "name": "清理久期历史会话",
+  "description": "每天 00:00 删除所有账号中最近 10 天没有活动的会话（含其他账号的同源副本）。运行中的会话会跳过。删除不可恢复：确认无误后再启用。",
+  "enabled": false,
+  "concurrency": {
+    "policy": "skip"
+  },
+  "trigger": {
+    "type": "manual"
+  },
+  "schedule": {
+    "type": "daily",
+    "time": "00:00"
+  },
+  "variables": {},
+  "steps": [
+    {
+      "op": "logic.catch",
+      "steps": [
+        {
+          "op": "session.cleanup",
+          "olderThanDays": 10,
+          "limit": 200,
+          "saveAs": "cleanup"
+        },
+        {
+          "op": "logic.if",
+          "condition": {
+            "left": "{{vars.cleanup.deleted}}",
+            "operator": "gt",
+            "right": 0
+          },
+          "then": [
+            {
+              "op": "notify.toast",
+              "level": "success",
+              "message": "已清理 {{vars.cleanup.deleted}} 个过期会话，跳过 {{vars.cleanup.skipped}} 个",
+              "duration": 6000
+            }
+          ]
+        }
+      ],
+      "onError": [
+        {
+          "op": "log.write",
+          "message": "清理过期会话失败",
+          "params": {
+            "reason": "{{vars.error.message}}"
+          }
+        }
+      ]
+    }
+  ],
+  "onSuccess": [],
+  "onFailure": []
+}
