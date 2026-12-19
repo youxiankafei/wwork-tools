@@ -4,6 +4,9 @@
 # 可选：内置 node_modules/ws（面板 DevTools 代理依赖；无则代理功能降级，其余功能不受影响）
 set -euo pipefail
 
+# Python heredoc 输出中文；Windows runner 默认 cp1252 会 UnicodeEncodeError
+export PYTHONUTF8=1
+
 # Git Bash on a clean Windows machine may expose a Microsoft Store python3
 # stub that exits without running Python.  Accept an explicit interpreter and
 # otherwise select the first candidate that can execute a tiny import check.
