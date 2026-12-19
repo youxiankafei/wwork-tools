@@ -1,38 +1,95 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 3,
   "id": "daily-account-checkin",
+  "revision": 2,
+  "upgradeFromContentHashes": [
+    "2dda13af4817c8783ca8cf7e7796ad42e48679f967bb9f30149a381664dec192"
+  ],
+  "upgradeSchedule": true,
   "name": "循环账号静默签到",
-  "description": "使用各账号 token 签到，不切换当前账号；跳过今日已签到账号。每小时、客户端加载和打开面板时检查。",
+  "description": "每天 07:00 后逐个账号随机等待 15-60 秒签到，不切换当前账号；当天已签到账号跳过，失败后随机 30-90 分钟重试。",
   "enabled": false,
   "trigger": {
     "type": "clientLoaded",
     "types": ["clientLoaded", "panelOpened"],
     "oncePerNavigation": true
   },
-  "schedule": { "type": "interval", "minutes": 60 },
+  "schedule": { "type": "interval", "minutes": 5 },
   "variables": {},
   "steps": [
+    { "op": "time.now", "format": "localHour", "saveAs": "hour" },
     {
-      "op": "account.forEach",
-      "accounts": "all",
-      "switch": false,
-      "steps": [
+      "op": "logic.if",
+      "condition": { "left": "{{vars.hour}}", "operator": "gte", "right": 7 },
+      "then": [
         {
-          "op": "logic.catch",
+          "op": "account.forEach",
+          "accounts": "all",
+          "switch": false,
           "steps": [
-            { "op": "account.checkin", "saveAs": "checkin" },
             {
-              "op": "logic.if",
-              "condition": { "left": "{{vars.checkin.skipped}}", "operator": "falsy" },
-              "then": [{ "op": "logic.delay", "ms": 250 }]
-            },
-            {
-              "op": "logic.assert",
-              "condition": { "left": "{{vars.checkin.ok}}", "operator": "truthy" },
-              "message": "该账号签到未成功，请检查登录状态或签到活动"
+              "op": "logic.catch",
+              "steps": [
+                { "op": "time.now", "format": "localDate", "saveAs": "today" },
+                { "op": "time.now", "format": "epochMs", "saveAs": "nowMs" },
+                { "op": "account.status", "fields": ["checkin.today"], "saveAs": "status" },
+                {
+                  "op": "logic.if",
+                  "condition": { "left": "{{vars.status.checkin.today}}", "operator": "falsy" },
+                  "then": [
+                    { "op": "state.get", "scope": "account", "key": "checkinRetryDate", "saveAs": "retryDate" },
+                    { "op": "state.get", "scope": "account", "key": "checkinRetryAt", "saveAs": "retryAt" },
+                    { "op": "vars.set", "key": "waitingRetry", "value": false },
+                    {
+                      "op": "logic.if",
+                      "condition": { "left": "{{vars.retryDate}}", "operator": "equals", "right": "{{vars.today}}" },
+                      "then": [
+                        {
+                          "op": "logic.if",
+                          "condition": { "left": "{{vars.nowMs}}", "operator": "lt", "right": "{{vars.retryAt}}" },
+                          "then": [{ "op": "vars.set", "key": "waitingRetry", "value": true }]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "logic.if",
+                      "condition": { "left": "{{vars.waitingRetry}}", "operator": "falsy" },
+                      "then": [
+                        { "op": "value.random", "min": 15000, "max": 60000, "saveAs": "delayMs" },
+                        { "op": "logic.delay", "ms": "{{vars.delayMs}}" },
+                        {
+                          "op": "logic.catch",
+                          "steps": [
+                            { "op": "account.checkin", "saveAs": "checkin" },
+                            {
+                              "op": "logic.assert",
+                              "condition": { "left": "{{vars.checkin.ok}}", "operator": "truthy" },
+                              "message": "该账号签到未成功，请检查登录状态或签到活动"
+                            },
+                            { "op": "state.set", "scope": "account", "key": "checkinRetryDate", "value": "" },
+                            { "op": "state.set", "scope": "account", "key": "checkinRetryAt", "value": 0 }
+                          ],
+                          "onError": [
+                            { "op": "time.now", "format": "epochMs", "saveAs": "retryNowMs" },
+                            { "op": "value.random", "min": 1800000, "max": 5400000, "saveAs": "retryDelay" },
+                            {
+                              "op": "value.number",
+                              "operator": "add",
+                              "values": ["{{vars.retryNowMs}}", "{{vars.retryDelay}}"],
+                              "saveAs": "nextRetryAt"
+                            },
+                            { "op": "state.set", "scope": "account", "key": "checkinRetryDate", "value": "{{vars.today}}" },
+                            { "op": "state.set", "scope": "account", "key": "checkinRetryAt", "value": "{{vars.nextRetryAt}}" }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "onError": []
             }
-          ],
-          "onError": []
+          ]
         }
       ]
     }

@@ -1,0 +1,168 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const automation = require('../scripts/automation');
+const { createTaskState } = require('../scripts/automation-runtime');
+
+const presetPath = path.join(__dirname, '../scripts/builtin/automations/daily-account-checkin.json');
+const preset = () => JSON.parse(fs.readFileSync(presetPath, 'utf8'));
+const localTime = (hour, minute = 0) => new Date(2026, 11, 20, hour, minute, 0, 0).getTime();
+
+function harness(accounts, options = {}) {
+  const stateData = {};
+  const state = createTaskState('daily-account-checkin', () => stateData, () => {});
+  const checkins = [];
+  const sleeps = [];
+  const statusCalls = [];
+  const run = (now, overrides = {}) => automation.executeTask(preset(), {
+    now,
+    sleep: async (ms) => sleeps.push(ms),
+    random: () => 0.5,
+    listAccounts: async () => accounts,
+    accountStatus: async (account) => {
+      statusCalls.push(account.uid);
+      return { uid: account.uid, checkin: { today: options.done ? options.done(account.uid) : false } };
+    },
+    accountCheckin: async (account) => {
+      checkins.push(account.uid);
+      return options.checkin(account.uid, checkins.filter((uid) => uid === account.uid).length);
+    },
+    getState: state.get,
+    setState: state.set,
+    ...overrides,
+  });
+  return { run, state, checkins, sleeps, statusCalls };
+}
+
+test('check-in preset validates with 5-minute schedule and 07:00 gate', () => {
+  const task = automation.validateTask(preset());
+  assert.equal(task.revision, 2);
+  assert.deepEqual(task.schedule, { type: 'interval', minutes: 5 });
+  assert.equal(task.upgradeSchedule, true);
+  assert.ok(task.upgradeFromContentHashes.includes('2dda13af4817c8783ca8cf7e7796ad42e48679f967bb9f30149a381664dec192'));
+});
+
+test('check-in does nothing before 07:00 local time', async () => {
+  const h = harness([{ uid: 'a' }, { uid: 'b' }], { checkin: () => ({ ok: true }) });
+  await h.run(localTime(6, 59));
+  assert.deepEqual(h.checkins, []);
+  assert.deepEqual(h.sleeps, []);
+  assert.deepEqual(h.statusCalls, []);
+});
+
+test('after 07:00 pending accounts sign serially after 15-60s random waits and done accounts skip', async () => {
+  const h = harness([{ uid: 'a' }, { uid: 'b' }, { uid: 'c' }], {
+    done: (uid) => uid === 'b',
+    checkin: () => ({ ok: true }),
+  });
+  await h.run(localTime(7, 0));
+  assert.deepEqual(h.checkins, ['a', 'c']);
+  assert.deepEqual(h.sleeps, [37500, 37500]);
+  assert.deepEqual(h.statusCalls, ['a', 'b', 'c']);
+});
+
+test('failed account waits 30-90 minutes before retry and stops after success', async () => {
+  let succeeded = false;
+  let attempts = 0;
+  const start = localTime(7, 0);
+  const h = harness([{ uid: 'a' }], {
+    done: () => succeeded,
+    checkin: () => {
+      attempts++;
+      if (attempts === 1) return { ok: false, code: 500, message: 'fail' };
+      succeeded = true;
+      return { ok: true };
+    },
+  });
+  await h.run(start, { random: () => 0.5 });
+  assert.deepEqual(h.checkins, ['a']);
+  assert.deepEqual(h.sleeps, [37500]);
+  assert.equal(await h.state.get('account', 'a', 'checkinRetryDate'), '2026-12-20');
+  assert.equal(await h.state.get('account', 'a', 'checkinRetryAt'), start + 3600000);
+
+  await h.run(start + 600000);
+  assert.deepEqual(h.checkins, ['a']);
+  assert.deepEqual(h.sleeps, [37500]);
+
+  await h.run(start + 3600000);
+  assert.deepEqual(h.checkins, ['a', 'a']);
+  assert.deepEqual(h.sleeps, [37500, 37500]);
+  assert.equal(await h.state.get('account', 'a', 'checkinRetryDate'), '');
+  assert.equal(await h.state.get('account', 'a', 'checkinRetryAt'), 0);
+
+  await h.run(start + 7200000);
+  assert.deepEqual(h.checkins, ['a', 'a']);
+});
+
+test('previous-day retry state does not block next day check-in', async () => {
+  const h = harness([{ uid: 'a' }], { checkin: () => ({ ok: true }) });
+  await h.state.set('account', 'a', 'checkinRetryDate', '2026-12-19');
+  await h.state.set('account', 'a', 'checkinRetryAt', localTime(23, 59) + 86400000);
+  await h.run(localTime(7, 0));
+  assert.deepEqual(h.checkins, ['a']);
+  assert.deepEqual(h.sleeps, [37500]);
+});
+
+test('random integer, local hour and templated delay operations', async () => {
+  const base = { schemaVersion: 2, id: 'ops', name: 'ops', trigger: { type: 'manual' }, schedule: { type: 'manual' } };
+  const task = (steps) => automation.validateTask({ ...base, steps });
+  assert.equal((await automation.executeTask(task([{ op: 'value.random', min: 10, max: 20 }]), { random: () => 0 })).result, 10);
+  assert.equal((await automation.executeTask(task([{ op: 'value.random', min: 10, max: 20 }]), { random: () => 0.999999 })).result, 20);
+  assert.throws(() => task([{ op: 'value.random', min: 5, max: 1 }]), /随机整数范围无效/);
+  assert.equal((await automation.executeTask(task([{ op: 'time.now', format: 'localHour' }]), { now: localTime(7) })).result, 7);
+  const sleeps = [];
+  const delayTask = automation.validateTask({ ...base, variables: { d: 123 }, steps: [{ op: 'logic.delay', ms: '{{vars.d}}' }] });
+  await automation.executeTask(delayTask, { sleep: async (ms) => sleeps.push(ms) });
+  assert.deepEqual(sleeps, [123]);
+});
+
+test('revisioned check-in preset upgrades existing task and applies 5-minute schedule', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-checkin-upgrade-'));
+  const oldTask = {
+    schemaVersion: 1,
+    id: 'daily-account-checkin',
+    name: '循环账号静默签到',
+    description: '使用各账号 token 签到，不切换当前账号；跳过今日已签到账号。每小时、客户端加载和打开面板时检查。',
+    enabled: false,
+    trigger: { type: 'clientLoaded', types: ['clientLoaded', 'panelOpened'], oncePerNavigation: true },
+    schedule: { type: 'interval', minutes: 60 },
+    variables: {},
+    steps: [{
+      op: 'account.forEach',
+      accounts: 'all',
+      switch: false,
+      steps: [{
+        op: 'logic.catch',
+        steps: [
+          { op: 'account.checkin', saveAs: 'checkin' },
+          { op: 'logic.if', condition: { left: '{{vars.checkin.skipped}}', operator: 'falsy' }, then: [{ op: 'logic.delay', ms: 250 }] },
+          { op: 'logic.assert', condition: { left: '{{vars.checkin.ok}}', operator: 'truthy' }, message: '该账号签到未成功，请检查登录状态或签到活动' },
+        ],
+        onError: [],
+      }],
+    }],
+    onSuccess: [],
+    onFailure: [],
+  };
+  try {
+    const oldFile = path.join(dir, 'old.json');
+    fs.writeFileSync(oldFile, JSON.stringify(oldTask));
+    assert.equal(automation.installBuiltinTask(dir, oldFile).status, 'installed');
+    const installed = automation.readAutomations(dir);
+    installed[0].enabled = true;
+    automation.writeAutomations(dir, installed);
+    const result = automation.installBuiltinTask(dir, presetPath);
+    const upgraded = automation.readAutomations(dir)[0];
+    assert.equal(result.status, 'upgraded');
+    assert.equal(upgraded.revision, 2);
+    assert.equal(upgraded.enabled, true);
+    assert.deepEqual(upgraded.schedule, { type: 'interval', minutes: 5 });
+    assert.equal(upgraded.steps[0].op, 'time.now');
+    assert.equal(upgraded.steps[0].format, 'localHour');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

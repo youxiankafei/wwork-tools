@@ -907,8 +907,10 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.270（本 fork）：补排查日志——切号入口、删会话失败、未授权请求、CDP 未连接原因（同错去重）、
 //          自动同步任务创建；浮球用量条居中且浮球离边距 22->36 防贴边。
 // 1.2.271（本 fork）：打开面板批量续 token 改严格串行 + 15-60s 随机间隔，接口立即返回并后台执行。
-const DAEMON_VERSION = '1.2.271';
-const DAEMON_BUILD_ID = 'release-1.2.271-20261219-token-refresh-throttle';
+// 1.2.272（本 fork）：账号签到改 07:00 后执行，逐账号随机等待 15-60s，失败后 30-90 分钟随机重试，每 5 分钟检查。
+// 1.2.273（本 fork）：派猫猫旅行逐账号随机等待 15-60s 后再请求旅行接口。
+const DAEMON_VERSION = '1.2.273';
+const DAEMON_BUILD_ID = 'release-1.2.273-20261220-travel-random';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({

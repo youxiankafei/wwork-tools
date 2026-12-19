@@ -1,6 +1,10 @@
 {
   "schemaVersion": 2,
   "id": "daily-growth-and-buddy",
+  "revision": 2,
+  "upgradeFromContentHashes": [
+    "e330c49b5221fdd8b0390d8d85820d3ae6e9d382aa45afa2039863fcd4785223"
+  ],
   "name": "派猫猫旅行",
   "description": "自动选择已拥有的 Buddy，派出旅行并领取旅行礼物。未领养 Buddy 的账号需先在官网同意协议并解锁，此任务会跳过。需要 WorkDaddy 1.2.66 或更新版本。",
   "enabled": false,
@@ -122,6 +126,8 @@
               "op": "logic.if",
               "condition": { "left": "{{vars.catSettledDay}}", "operator": "notEquals", "right": "{{runtime.time.localDate}}" },
               "then": [
+                { "op": "value.random", "min": 15000, "max": 60000, "saveAs": "travelDelayMs" },
+                { "op": "logic.delay", "ms": "{{vars.travelDelayMs}}" },
                 {
                   "op": "http.requestAsAccount",
                   "method": "GET",

@@ -68,6 +68,7 @@ const CAPABILITIES = [
   { id: 'time.now', zh: '读取当前时间', descriptionZh: '以 ISO、毫秒时间戳或本地日期格式读取当前时间。', example: { op: 'time.now', format: 'epochMs', saveAs: 'nowMs' } },
   { id: 'value.uuid', zh: '生成唯一编号', descriptionZh: '生成适用于请求、事件和幂等键的 UUID。', example: { op: 'value.uuid', saveAs: 'requestId' } },
   { id: 'value.number', zh: '数值计算', descriptionZh: '对数值执行加减乘除、最小值或最大值运算，并可限制结果范围。', example: { op: 'value.number', operator: 'subtract', values: [10, 3], min: 0, saveAs: 'remaining' } },
+  { id: 'value.random', zh: '生成随机整数', descriptionZh: '生成闭区间 [min, max] 内的随机整数，用于错峰等待。', example: { op: 'value.random', min: 15000, max: 60000, saveAs: 'delayMs' } },
   { id: 'notify.toast', zh: '显示提示', descriptionZh: '使用 react-hot-toast 从窗口底部弹出提示。level 支持 info/success/warning/error/loading；duration 为 1000–60000 毫秒，默认 4200（loading 默认持续显示）。同一 id 更新原提示；saveAs 保存返回的 id。', example: { op: 'notify.toast', level: 'success', message: '任务完成', duration: 4200, id: 'progress' } },
   { id: 'notify.dismiss', zh: '关闭通知', descriptionZh: '按 id 关闭本次运行创建的提示，不影响其他任务或界面通知。任务结束时自动清理未结束的 loading 提示。', example: { op: 'notify.dismiss', id: 'progress' } },
   { id: 'notify.afterAllTasks', zh: '全部任务完成后汇报主账号', descriptionZh: '手动监听当前账号的全部 WorkBuddy 会话，连续确认完成后用主账号 token 新建云端汇报会话；不切换账号。未设置主账号或当前即主账号时跳过；账号变化、失败、状态不明时不发送。最长等待 24 小时。', example: { op: 'notify.afterAllTasks', timeoutMs: 86400000 } },
@@ -351,7 +352,7 @@ function installBuiltinTask(dataDir, file, profile) {
     ...task,
     enabled: tasks[index].enabled !== false,
     trigger: tasks[index].trigger || task.trigger,
-    schedule: tasks[index].schedule || task.schedule,
+    schedule: task.upgradeSchedule ? task.schedule : (tasks[index].schedule || task.schedule),
     updatedAt: Date.now(),
   };
   const next = tasks.slice();
@@ -424,10 +425,11 @@ function validateSteps(steps, depth = 0, schemaVersion = 1) {
       if (['scope', 'ids', 'accountUid'].some((key) => Object.hasOwn(step, key))) throw new Error('清理步骤不接受 scope、ids 或 accountUid');
     }
     if (/^state\./.test(op) && (!['task','account'].includes(step.scope || 'task') || typeof step.key !== 'string' || !step.key.trim())) throw new Error('状态需要有效的 scope 和 key');
-    if (schemaVersion < 2 && (['time.now', 'value.uuid', 'value.number'].includes(op) || step.ttlMs != null)) throw new Error('该能力需要自动化协议 V2');
+    if (schemaVersion < 2 && (['time.now', 'value.uuid', 'value.number', 'value.random'].includes(op) || step.ttlMs != null)) throw new Error('该能力需要自动化协议 V2');
     if (op === 'state.set' && step.ttlMs != null && (!Number.isInteger(step.ttlMs) || step.ttlMs < 1 || step.ttlMs > 31536000000)) throw new Error('状态有效期必须是 1–31536000000 毫秒的整数');
-    if (op === 'time.now' && !['iso', 'epochMs', 'localDate'].includes(step.format || 'iso')) throw new Error('不支持的时间格式');
+    if (op === 'time.now' && !['iso', 'epochMs', 'localDate', 'localHour'].includes(step.format || 'iso')) throw new Error('不支持的时间格式');
     if (op === 'value.number' && !['add', 'subtract', 'multiply', 'divide', 'min', 'max'].includes(step.operator)) throw new Error('不支持的数值运算');
+    if (op === 'value.random' && (!Number.isSafeInteger(step.min) || !Number.isSafeInteger(step.max) || step.min > step.max || step.max - step.min > 1000000000)) throw new Error('随机整数范围无效');
     if (step.saveAs && (!/^[A-Za-z_][\w-]{0,79}$/.test(step.saveAs) || ['__proto__','prototype','constructor'].includes(step.saveAs))) throw new Error('saveAs 必须是变量名');
     if (step.locators) { if (!Array.isArray(step.locators) || !step.locators.length || step.locators.length > 10) throw new Error('候选定位器需要 1–10 项'); step.locators.forEach(validateLocator); }
     if (!SUPPORTED_OPS.has(op)) throw new Error(`第 ${index + 1} 步不支持能力: ${op || '(空)'}`);
@@ -794,7 +796,12 @@ async function executeTask(taskInput, options = {}) {
   const log = typeof options.log === 'function' ? options.log : () => {};
   const isCancelled = typeof options.isCancelled === 'function' ? options.isCancelled : () => false;
   const assertActive = () => { if (isCancelled()) throw new Error('任务已停止'); };
-  const wait = async ms => { let remaining = ms; do { assertActive(); const chunk = Math.min(100, Math.max(0,remaining)); await new Promise(r => setTimeout(r,chunk)); remaining -= chunk; } while(remaining>0); assertActive(); };
+  const wait = async ms => {
+    if (typeof options.sleep === 'function') { await options.sleep(ms); assertActive(); return; }
+    let remaining = ms;
+    do { assertActive(); const chunk = Math.min(100, Math.max(0,remaining)); await new Promise(r => setTimeout(r,chunk)); remaining -= chunk; } while(remaining>0);
+    assertActive();
+  };
   const BREAK = Symbol('break');
   let loopDepth = 0;
   const withLoop = async fn => { loopDepth++; try { return await fn(); } finally { loopDepth--; } };
@@ -822,7 +829,8 @@ async function executeTask(taskInput, options = {}) {
     const op = String(step.op || '');
     if (op === 'logic.sequence') return runSteps(step.steps || []);
     if (op === 'logic.delay' || op === 'dom.wait' && step.seconds != null && !step.until && !step.locator) {
-      const ms = Math.min(300000, Math.max(0, Number(step.ms != null ? step.ms : Number(step.seconds || 0) * 1000) || 0));
+      const rawMs = step.ms != null ? resolveValue(step.ms, ctx) : Number(step.seconds || 0) * 1000;
+      const ms = Math.min(300000, Math.max(0, Number(rawMs) || 0));
       await wait(ms);
       return { ok: true, waitedMs: ms };
     }
@@ -850,9 +858,16 @@ async function executeTask(taskInput, options = {}) {
       const date = new Date(at);
       if ((step.format || 'iso') === 'epochMs') return at;
       if (step.format === 'localDate') return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+      if (step.format === 'localHour') return date.getHours();
       return date.toISOString();
     }
     if (op === 'value.uuid') return String((options.randomUUID || crypto.randomUUID)());
+    if (op === 'value.random') {
+      const min = Number(step.min), max = Number(step.max);
+      const random = typeof options.random === 'function' ? options.random : Math.random;
+      const fraction = Math.min(0.9999999999999999, Math.max(0, Number(random()) || 0));
+      return min + Math.floor(fraction * (max - min + 1));
+    }
     if (op === 'value.number') {
       const values = resolveValue(step.values, ctx);
       if (!Array.isArray(values) || !values.length || values.some((value) => !Number.isFinite(Number(value)))) throw new Error('数值运算需要有效的 values 数组');
