@@ -49,7 +49,15 @@ jobs:
           Copy-Item -Recurse -Force (Join-Path $tmp 'node_modules/ws') scripts/node_modules/ws
 
       - name: Run tests
-        run: node test/run-tests.js
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/windows-tests.log"
+          if ! node test/run-tests.js 2>&1 | tee "$log"; then
+            msg="$(tail -n 60 "$log" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+            echo "::error title=Windows tests failed::$msg"
+            exit 1
+          fi
 
       - name: Install Inno Setup 6
         shell: pwsh
