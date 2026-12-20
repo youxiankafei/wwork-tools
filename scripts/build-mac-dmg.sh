@@ -57,6 +57,7 @@ echo "==> profile: ${PROFILE}"
 echo "==> 版本: ${VERSION}"
 if [ -n "$ARCH" ]; then echo "==> 架构: ${ARCH} (${ARCH_MACHO})"; fi
 echo "==> 产物: ${OUT}"
+mkdir -p "$(dirname "$OUT")"
 
 if [ -n "$ARCH" ]; then
   MACHO_LIST="$(mktemp)"
