@@ -279,7 +279,6 @@ start_daemon() {
     <key>WBSWITCH_PORT</key><string>${UI_PORT}</string>
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>WBSWITCH_WORKBUDDY_BIN</key><string>${APP_BIN}</string>
-${TARGET_ENV_XML}
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

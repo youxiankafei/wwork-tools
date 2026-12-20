@@ -58,12 +58,17 @@ jobs:
           BUILD_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
+          log="$RUNNER_TEMP/mac-build.log"
           for arch in arm64 x64; do
-            WORKDADDY_BUILD_VERSION="$BUILD_VERSION" \
-            WORKDADDY_BUILD_PROFILE=workbuddy-cn \
-            WORKDADDY_BUILD_ARCH="$arch" \
-            WORKDADDY_SKIP_FINDER=1 \
-            bash scripts/build-mac-dmg.sh
+            if ! WORKDADDY_BUILD_VERSION="$BUILD_VERSION" \
+              WORKDADDY_BUILD_PROFILE=workbuddy-cn \
+              WORKDADDY_BUILD_ARCH="$arch" \
+              WORKDADDY_SKIP_FINDER=1 \
+              bash scripts/build-mac-dmg.sh 2>&1 | tee -a "$log"; then
+              msg="$(tail -n 25 "$log" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              echo "::error title=macOS build failed ($arch)::$msg"
+              exit 1
+            fi
           done
 
       - name: Verify macOS artifacts
