@@ -3,7 +3,8 @@ param(
   [string]$OutputDirectory = '',
   [string]$IsccPath = '',
   [ValidateSet('workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl')][string]$Profile = 'workbuddy-cn',
-  [string]$Version = ''
+  [string]$Version = '',
+  [switch]$SetupOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -103,6 +104,7 @@ try {
     throw "Setup artifact is missing or empty: $setup"
   }
   Write-Host "Created $setup"
+  if ($SetupOnly) { return }
   # Setup.exe 只安装 scripts/ 与原生启动器；便携标记和启动/停止脚本留在 ZIP 中。
   $portable = Join-Path $OutputDirectory ("$packageName-Portable-$version.zip")
   Move-Item -LiteralPath $zipPath -Destination $portable -Force

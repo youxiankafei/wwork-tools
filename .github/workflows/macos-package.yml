@@ -1,0 +1,129 @@
+name: macOS Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version x.y.z (empty: use DAEMON_VERSION from scripts/daemon.js)"
+        required: false
+        default: ""
+        type: string
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          v="$(printf '%s' "${INPUT_VERSION:-}" | tr -d '[:space:]')"
+          if [ -z "$v" ] && [ "${REF_TYPE:-}" = "tag" ]; then
+            v="${REF_NAME#v}"
+          fi
+          if [ -z "$v" ]; then
+            v="$(grep -o "DAEMON_VERSION = '[^']*'" scripts/daemon.js | head -1 | cut -d"'" -f2)"
+          fi
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version: '$v'" >&2
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure WorkDaddy.app shell
+        shell: bash
+        env:
+          SHELL_URL: ${{ vars.WORKDADDY_APP_SHELL_URL }}
+        run: |
+          set -euo pipefail
+          if [ -d WorkDaddy.app/Contents/MacOS ]; then
+            echo "==> 使用工作区 WorkDaddy.app"
+            exit 0
+          fi
+          if [ -z "${SHELL_URL:-}" ]; then
+            echo "错误：工作区缺少 WorkDaddy.app，且仓库 Variable WORKDADDY_APP_SHELL_URL 未配置" >&2
+            exit 1
+          fi
+          tmp="$(mktemp -d)"
+          curl --fail --location --retry 3 --retry-delay 2 --silent --show-error "$SHELL_URL" -o "$tmp/shell.zip"
+          unzip -q "$tmp/shell.zip" -d "$tmp/extract"
+          found="$(find "$tmp/extract" -maxdepth 4 -type d -name WorkDaddy.app | head -1)"
+          if [ -z "$found" ]; then
+            echo "错误：壳压缩包内未找到 WorkDaddy.app" >&2
+            exit 1
+          fi
+          cp -R "$found" WorkDaddy.app
+          if [ ! -d WorkDaddy.app/Contents/MacOS ]; then
+            echo "错误：解出的 WorkDaddy.app 缺少 Contents/MacOS" >&2
+            exit 1
+          fi
+          rm -rf "$tmp"
+          echo "==> 已从 WORKDADDY_APP_SHELL_URL 获取 WorkDaddy.app"
+
+      - name: Build macOS DMGs
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for arch in arm64 x64; do
+            WORKDADDY_BUILD_VERSION="$BUILD_VERSION" \
+            WORKDADDY_BUILD_PROFILE=workbuddy-cn \
+            WORKDADDY_BUILD_ARCH="$arch" \
+            WORKDADDY_SKIP_FINDER=1 \
+            bash scripts/build-mac-dmg.sh
+          done
+
+      - name: Verify macOS artifacts
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          dir=release/macos
+          if [ ! -d "$dir" ]; then
+            echo "错误：缺少 $dir 目录" >&2
+            exit 1
+          fi
+          expected="$(printf '%s\n' "WorkDaddy-${BUILD_VERSION}-arm64.dmg" "WorkDaddy-${BUILD_VERSION}-x64.dmg" | LC_ALL=C sort)"
+          actual="$(cd "$dir" && ls -1A | LC_ALL=C sort)"
+          if [ "$actual" != "$expected" ]; then
+            echo "错误：macOS 产物不符合预期" >&2
+            echo "期望:" >&2
+            printf '%s\n' "$expected" >&2
+            echo "实际:" >&2
+            printf '%s\n' "$actual" >&2
+            exit 1
+          fi
+          for f in "$dir/WorkDaddy-${BUILD_VERSION}-arm64.dmg" "$dir/WorkDaddy-${BUILD_VERSION}-x64.dmg"; do
+            if [ ! -s "$f" ]; then
+              echo "错误：产物缺失或为空: $f" >&2
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WorkDaddy-macOS-${{ steps.version.outputs.version }}
+          if-no-files-found: error
+          path: |
+            release/macos/WorkDaddy-${{ steps.version.outputs.version }}-arm64.dmg
+            release/macos/WorkDaddy-${{ steps.version.outputs.version }}-x64.dmg

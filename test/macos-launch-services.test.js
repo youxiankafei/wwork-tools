@@ -9,9 +9,12 @@ const read = (name) => fs.readFileSync(path.join(repoRoot, 'scripts', name), 'ut
 const LSREGISTER_PATH =
   '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
 
-test('macOS DMG declares an arm64 LaunchServices architecture priority', () => {
+test('macOS DMG declares a LaunchServices architecture priority for the target arch', () => {
   const build = read('build-mac-dmg.sh');
-  assert.match(build, /LS_ARCH_PRIORITY="arm64"/);
+  assert.match(build, /ARCH_PRIORITY="arm64"/);
+  assert.match(build, /arm64\) ARCH_MACHO="arm64"; ARCH_PRIORITY="arm64"/);
+  assert.match(build, /x64\) ARCH_MACHO="x86_64"; ARCH_PRIORITY="x86_64"/);
+  assert.match(build, /LS_ARCH_PRIORITY="\$\{ARCH_PRIORITY\}"/);
   assert.match(build, /Add :LSArchitecturePriority array/);
   assert.match(build, /Add :LSArchitecturePriority:0 string \$\{LS_ARCH_PRIORITY\}/);
   // 声明必须落在打包产物上，而不是只在仓库里的壳上。

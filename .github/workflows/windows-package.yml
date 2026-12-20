@@ -97,15 +97,31 @@ jobs:
           if (-not $iscc) { throw 'Inno Setup 6 ISCC.exe not found' }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-release.ps1 `
             -Version $env:BUILD_VERSION `
+            -Profiles workbuddy-cn `
+            -SetupOnly `
             -PythonPath $python `
             -GoPath $go `
             -IsccPath $iscc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Verify Windows artifacts
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $dir = Join-Path (Get-Location).Path 'release/windows'
+          if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw 'release/windows directory not found' }
+          $expected = "WorkDaddy-Setup-$env:BUILD_VERSION.exe"
+          $files = @(Get-ChildItem -LiteralPath $dir -File | ForEach-Object { $_.Name } | Sort-Object)
+          $expectedList = @($expected)
+          if (($files -join "`n") -ne ($expectedList -join "`n")) {
+            throw "Unexpected Windows artifacts: $($files -join ', '); expected only $expected"
+          }
+          $item = Get-Item -LiteralPath (Join-Path $dir $expected)
+          if ($item.Length -le 0) { throw "Empty Windows artifact: $expected" }
+
       - uses: actions/upload-artifact@v4
         with:
           name: WorkDaddy-Windows-${{ steps.version.outputs.version }}
           if-no-files-found: error
-          path: |
-            release/windows/*-Setup-*.exe
-            release/windows/*-Portable-*.zip
+          path: release/windows/WorkDaddy-Setup-${{ steps.version.outputs.version }}.exe

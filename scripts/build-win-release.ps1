@@ -5,7 +5,9 @@ param(
   [string]$GitBashPath = '',
   [string]$IsccPath = '',
   [string]$PythonPath = '',
-  [string]$GoPath = ''
+  [string]$GoPath = '',
+  [string[]]$Profiles = @('workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl'),
+  [switch]$SetupOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -89,7 +91,8 @@ function Invoke-WindowsInstallerBuild {
   param(
     [Parameter(Mandatory)][string]$Profile,
     [Parameter(Mandatory)][string]$ReleaseVersion,
-    [Parameter(Mandatory)][string]$Compiler
+    [Parameter(Mandatory)][string]$Compiler,
+    [switch]$SetupOnly
   )
 
   Write-Host "==> 编译 $Profile Setup.exe"
@@ -97,16 +100,18 @@ function Invoke-WindowsInstallerBuild {
     -Profile $Profile `
     -Version $ReleaseVersion `
     -OutputDirectory $OutputDirectory `
-    -IsccPath $Compiler | Out-Host
+    -IsccPath $Compiler `
+    -SetupOnly:$SetupOnly | Out-Host
   if ($LASTEXITCODE -ne 0) {
     throw "$Profile Setup.exe 生成失败（退出码 $LASTEXITCODE）。"
   }
   $packageName = (@{'workbuddy-cn'='WorkDaddy'; 'workbuddy-ai'='WorkDaddy-AI'; 'codebuddy-cn'='CodeDaddy-CN'; 'codebuddy-intl'='CodeDaddy'})[$Profile]
   $setup = Join-Path $OutputDirectory "$packageName-Setup-$ReleaseVersion.exe"
-  $portable = Join-Path $OutputDirectory "$packageName-Portable-$ReleaseVersion.zip"
   if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
     throw "未找到生成的安装包: $setup"
   }
+  if ($SetupOnly) { return $setup }
+  $portable = Join-Path $OutputDirectory "$packageName-Portable-$ReleaseVersion.zip"
   if (-not (Test-Path -LiteralPath $portable -PathType Leaf)) {
     throw "未找到生成的便携包: $portable"
   }
@@ -160,10 +165,16 @@ try {
   }
 
   New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+  $supportedProfiles = @('workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl')
+  foreach ($profile in $Profiles) {
+    if ($supportedProfiles -notcontains $profile) {
+      throw "未知 profile: $profile"
+    }
+  }
   $packages = @()
-  foreach ($profile in @('workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl')) {
+  foreach ($profile in $Profiles) {
     Invoke-WindowsZipBuild -Bash $bash -Profile $profile -ReleaseVersion $Version -CachedPython $PythonPath -GoExecutable $GoPath
-    $packages += Invoke-WindowsInstallerBuild -Profile $profile -ReleaseVersion $Version -Compiler $iscc
+    $packages += Invoke-WindowsInstallerBuild -Profile $profile -ReleaseVersion $Version -Compiler $iscc -SetupOnly:$SetupOnly
   }
 
   Write-Host "`n============================================================"

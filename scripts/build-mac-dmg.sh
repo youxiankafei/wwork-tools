@@ -20,6 +20,18 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "错误：发布版本必须是 x.y.z，实际为 ${VERSION}" >&2
   exit 2
 fi
+ARCH="${WORKDADDY_BUILD_ARCH:-}"
+ARCH_SUFFIX=""
+ARCH_MACHO=""
+ARCH_PRIORITY="arm64"
+if [ -n "$ARCH" ]; then
+  case "$ARCH" in
+    arm64) ARCH_MACHO="arm64"; ARCH_PRIORITY="arm64" ;;
+    x64) ARCH_MACHO="x86_64"; ARCH_PRIORITY="x86_64" ;;
+    *) echo "错误：未知架构 ${ARCH}（仅支持 arm64 / x64）" >&2; exit 2 ;;
+  esac
+  ARCH_SUFFIX="-${ARCH}"
+fi
 APP="WorkDaddy.app"
 DMG_WINDOW_WIDTH=620
 DMG_WINDOW_HEIGHT=400
@@ -34,16 +46,40 @@ if [ -z "$PROFILE" ]; then
   exit 0
 fi
 case "$PROFILE" in
-  workbuddy-ai) PACKAGE_APP_NAME="WorkDaddy AI"; OUT="release/macos/WorkDaddy-AI-${VERSION}.dmg" ;;
-  codebuddy-cn) PACKAGE_APP_NAME="CodeDaddy CN"; OUT="release/macos/CodeDaddy-CN-${VERSION}.dmg" ;;
-  codebuddy-intl) PACKAGE_APP_NAME="CodeDaddy"; OUT="release/macos/CodeDaddy-${VERSION}.dmg" ;;
-  workbuddy-cn) PACKAGE_APP_NAME="WorkDaddy"; OUT="release/macos/WorkDaddy-${VERSION}.dmg" ;;
+  workbuddy-ai) PACKAGE_APP_NAME="WorkDaddy AI"; OUT="release/macos/WorkDaddy-AI-${VERSION}${ARCH_SUFFIX}.dmg" ;;
+  codebuddy-cn) PACKAGE_APP_NAME="CodeDaddy CN"; OUT="release/macos/CodeDaddy-CN-${VERSION}${ARCH_SUFFIX}.dmg" ;;
+  codebuddy-intl) PACKAGE_APP_NAME="CodeDaddy"; OUT="release/macos/CodeDaddy-${VERSION}${ARCH_SUFFIX}.dmg" ;;
+  workbuddy-cn) PACKAGE_APP_NAME="WorkDaddy"; OUT="release/macos/WorkDaddy-${VERSION}${ARCH_SUFFIX}.dmg" ;;
   *) echo "未知 profile: $PROFILE" >&2; exit 2 ;;
 esac
 
 echo "==> profile: ${PROFILE}"
 echo "==> 版本: ${VERSION}"
+if [ -n "$ARCH" ]; then echo "==> 架构: ${ARCH} (${ARCH_MACHO})"; fi
 echo "==> 产物: ${OUT}"
+
+if [ -n "$ARCH" ]; then
+  MACHO_LIST="$(mktemp)"
+  find "$APP" -type f -exec file {} + 2>/dev/null | awk -F: '/Mach-O/ {print $1}' > "$MACHO_LIST"
+  if [ ! -s "$MACHO_LIST" ]; then
+    rm -f "$MACHO_LIST"
+    echo "错误：${APP} 中未找到 Mach-O 可执行文件，无法校验架构" >&2
+    exit 3
+  fi
+  while IFS= read -r macho; do
+    archs="$(lipo -archs "$macho" 2>/dev/null || true)"
+    case " ${archs} " in
+      *" ${ARCH_MACHO} "*) ;;
+      *)
+        rm -f "$MACHO_LIST"
+        echo "错误：${macho} 不含目标架构 ${ARCH}（实际: ${archs:-未知}）" >&2
+        exit 3
+        ;;
+    esac
+  done < "$MACHO_LIST"
+  rm -f "$MACHO_LIST"
+  echo "==> 壳架构校验通过: 全部 Mach-O 含 ${ARCH_MACHO}"
+fi
 
 # Synchronize source into a temporary shell; keep the reusable app untouched.
 SHELL_STAGE="$(mktemp -d)"
@@ -154,7 +190,7 @@ if /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$PACKAGE_APP/Contents/I
 else
   /usr/libexec/PlistBuddy -c 'Add :CFBundleIconName string AppIcon' "$PACKAGE_APP/Contents/Info.plist"
 fi
-LS_ARCH_PRIORITY="arm64"
+LS_ARCH_PRIORITY="${ARCH_PRIORITY}"
 if /usr/libexec/PlistBuddy -c 'Print :LSArchitecturePriority' "$PACKAGE_APP/Contents/Info.plist" >/dev/null 2>&1; then
   /usr/libexec/PlistBuddy -c 'Delete :LSArchitecturePriority' "$PACKAGE_APP/Contents/Info.plist"
 fi
