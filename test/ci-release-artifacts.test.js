@@ -46,7 +46,7 @@ test('macOS build script supports arch-specific dmg names and shell arch checks'
 
 test('macOS CI builds both architectures in one job and uploads only when both exist', () => {
   const workflow = read('.github', 'workflows', 'macos-package.yml');
-  assert.match(workflow, /runs-on: macos-14/);
+  assert.match(workflow, /runs-on: macos-13/);
   assert.match(workflow, /for arch in arm64 x64; do/);
   assert.match(workflow, /WORKDADDY_BUILD_PROFILE=workbuddy-cn/);
   assert.match(workflow, /WORKDADDY_BUILD_ARCH="\$arch"/);

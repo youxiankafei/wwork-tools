@@ -18,7 +18,7 @@
 
 **Testing**: `node:test`，入口 `node test/run-tests.js`；新增静态契约测试校验 workflow 与脚本
 
-**Target Platform**: GitHub Actions（`windows-latest`、`macos-14`）
+**Target Platform**: GitHub Actions（`windows-latest`、`macos-13`）
 
 **Project Type**: 桌面应用打包脚本 + CI 工作流
 
@@ -82,7 +82,7 @@ wwork-tools/
 1. **Windows 跳过构建**：`build-win-release.ps1` 增加 `-Profiles`（默认四 profile 数组）与 `-SetupOnly`；循环改为遍历 `$Profiles`，调用 `build-win-installer.ps1` 时透传 `-SetupOnly`。默认值与现有测试断言保持一致（测试改为断言默认数组仍含四 profile）。`build-win-installer.ps1` 在 `-SetupOnly` 下不执行 `Move-Item $zipPath $portable`，暂存 ZIP 由既有 `finally` 清理；`build-win-release.ps1` 在 `-SetupOnly` 下只校验 Setup 存在，不校验 Portable。
 2. **Windows workflow**：Build 步骤传 `-Profiles workbuddy-cn -SetupOnly`；上传前新增 PowerShell 校验步骤：`release/windows` 目录必须恰好只有 `WorkDaddy-Setup-<version>.exe` 且非空，多文件或少文件直接 `exit 1`；`upload-artifact` 的 `path` 改为单文件精确路径 `release/windows/WorkDaddy-Setup-${{ steps.version.outputs.version }}.exe`，保留 `if-no-files-found: error`。
 3. **macOS 架构参数化**：`build-mac-dmg.sh` 读取 `WORKDADDY_BUILD_ARCH`，合法值 `arm64` / `x64`，未设时按现状不改变输出；设置时：`LS_ARCH_PRIORITY` 映射 `arm64→arm64`、`x64→x86_64`；`OUT` 在 `workbuddy-cn` 下变为 `release/macos/WorkDaddy-${VERSION}-${ARCH}.dmg`；打包前用 `lipo -archs` 校验壳 `Contents/MacOS/launcher` 与内置 Node 可执行文件包含目标架构，不包含则失败退出。未设 `WORKDADDY_BUILD_PROFILE` 的本地批量循环保持原样。
-4. **macOS workflow**：新增 `.github/workflows/macos-package.yml`，触发同 Windows（`workflow_dispatch` + `push` master / `v*` tags），`runs-on: macos-14`；Step 依次解析版本（复用 Windows 逻辑）、准备 `WorkDaddy.app` 壳（工作区已有则用；否则从仓库变量 `WORKDADDY_APP_SHELL_URL` 下载 zip 解压；两者都没有直接失败）、执行 `WORKDADDY_SKIP_FINDER=1 WORKDADDY_BUILD_PROFILE=workbuddy-cn WORKDADDY_BUILD_ARCH=<arch> bash scripts/build-mac-dmg.sh`（arm64、x64 各一次）、校验 `release/macos` 恰好两个目标 dmg 且非空、`upload-artifact` 上传两文件（`if-no-files-found: error`）。任一架构失败则 job 失败，不上传。
+4. **macOS workflow**：新增 `.github/workflows/macos-package.yml`，触发同 Windows（`workflow_dispatch` + `push` master / `v*` tags），`runs-on: macos-13`（`macos-14` 在本仓库报 `macos-14-arm64-us-default` 不支持；打包只改壳元数据，不依赖 runner 架构）；Step 依次解析版本（复用 Windows 逻辑）、准备 `WorkDaddy.app` 壳（工作区已有则用；否则从仓库变量 `WORKDADDY_APP_SHELL_URL` 下载 zip 解压；两者都没有直接失败）、执行 `WORKDADDY_SKIP_FINDER=1 WORKDADDY_BUILD_PROFILE=workbuddy-cn WORKDADDY_BUILD_ARCH=<arch> bash scripts/build-mac-dmg.sh`（arm64、x64 各一次）、校验 `release/macos` 恰好两个目标 dmg 且非空、`upload-artifact` 上传两文件（`if-no-files-found: error`）。任一架构失败则 job 失败，不上传。
 5. **版本**：workflow 版本解析保持「input → tag → `scripts/daemon.js`」；`origin/master` 的 `DAEMON_VERSION` 已是 `1.2.273`，无需为本次需求再改版本号。当前本地分支落后于 `origin/master`（`9764a7a`，`1.2.271`），实施前先同步。
 6. **测试更新**：`test/windows-release-script.test.js` 的默认 profile 循环断言改为匹配默认参数数组 + `-SetupOnly`；`test/macos-launch-services.test.js` 匹配 `LS_ARCH_PRIORITY` 的新映射与默认值；新增 `test/ci-release-artifacts.test.js` 断言 Windows 上传路径只含 Setup、调用参数含 `-Profiles workbuddy-cn -SetupOnly`、无 Portable/AI 上传路径；断言 mac workflow 含 arm64/x64 两次构建、`WorkDaddy-$VERSION-$ARCH.dmg` 命名、壳预检与上传前校验。
 
