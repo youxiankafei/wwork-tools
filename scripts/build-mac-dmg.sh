@@ -622,7 +622,14 @@ rm -rf -- "$MOUNT_DIR/.fseventsd"
 # 占位目录，避免 Finder 把系统元数据目录当作安装内容显示。
 mkdir -p "$MOUNT_DIR/.fseventsd"
 chflags hidden "$MOUNT_DIR/.background" "$MOUNT_DIR/.fseventsd" 2>/dev/null || true
-hdiutil detach "$DMG_DEVICE" >/dev/null
+DETACHED=0
+for _ in 1 2 3 4 5; do
+  if hdiutil detach "$DMG_DEVICE" >/dev/null 2>&1; then DETACHED=1; break; fi
+  sleep 2
+done
+if [ "$DETACHED" != "1" ]; then
+  hdiutil detach "$DMG_DEVICE" -force >/dev/null 2>&1 || true
+fi
 DMG_DEVICE=""
 rm -f "$OUT"
 hdiutil convert "$RW_DMG" -ov -format UDZO -imagekey zlib-level=9 -o "$OUT" >/dev/null
