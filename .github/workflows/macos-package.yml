@@ -48,35 +48,9 @@ jobs:
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
-      - name: Ensure WorkDaddy.app shell
+      - name: Prepare WorkDaddy.app shell
         shell: bash
-        env:
-          SHELL_URL: ${{ vars.WORKDADDY_APP_SHELL_URL }}
-        run: |
-          set -euo pipefail
-          if [ -d WorkDaddy.app/Contents/MacOS ]; then
-            echo "==> 使用工作区 WorkDaddy.app"
-            exit 0
-          fi
-          if [ -z "${SHELL_URL:-}" ]; then
-            echo "错误：工作区缺少 WorkDaddy.app，且仓库 Variable WORKDADDY_APP_SHELL_URL 未配置" >&2
-            exit 1
-          fi
-          tmp="$(mktemp -d)"
-          curl --fail --location --retry 3 --retry-delay 2 --silent --show-error "$SHELL_URL" -o "$tmp/shell.zip"
-          unzip -q "$tmp/shell.zip" -d "$tmp/extract"
-          found="$(find "$tmp/extract" -maxdepth 4 -type d -name WorkDaddy.app | head -1)"
-          if [ -z "$found" ]; then
-            echo "错误：壳压缩包内未找到 WorkDaddy.app" >&2
-            exit 1
-          fi
-          cp -R "$found" WorkDaddy.app
-          if [ ! -d WorkDaddy.app/Contents/MacOS ]; then
-            echo "错误：解出的 WorkDaddy.app 缺少 Contents/MacOS" >&2
-            exit 1
-          fi
-          rm -rf "$tmp"
-          echo "==> 已从 WORKDADDY_APP_SHELL_URL 获取 WorkDaddy.app"
+        run: bash scripts/prepare-mac-app.sh
 
       - name: Build macOS DMGs
         shell: bash

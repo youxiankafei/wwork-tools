@@ -16,7 +16,7 @@
   - `WorkDaddy-<VERSION>-x64.dmg`
 - 构建调用（每个架构一次）：
   `WORKDADDY_BUILD_VERSION=<VERSION> WORKDADDY_BUILD_PROFILE=workbuddy-cn WORKDADDY_BUILD_ARCH=<arch> WORKDADDY_SKIP_FINDER=1 bash scripts/build-mac-dmg.sh`
-- 失败条件：`WorkDaddy.app` 壳不可得或不含目标架构；任一 dmg 缺失或为空；`release/macos/` 出现其他文件。
+- 失败条件：`scripts/prepare-mac-app.sh` 生成 app 壳失败；任一 dmg 缺失或为空；`release/macos/` 出现其他文件。
 
 ## 本地脚本兼容契约
 

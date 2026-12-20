@@ -41,7 +41,25 @@ test('macOS build script supports arch-specific dmg names and shell arch checks'
   assert.ok(build.includes('WorkDaddy-${VERSION}${ARCH_SUFFIX}.dmg'));
   assert.match(build, /lipo -archs "\$macho"/);
   assert.match(build, /不含目标架构 \$\{ARCH\}/);
+  assert.match(build, /壳为脚本形态，无 Mach-O 文件，按架构无关处理/);
   assert.match(build, /LS_ARCH_PRIORITY="\$\{ARCH_PRIORITY\}"/);
+});
+
+test('macOS CI generates the app shell from tracked templates', () => {
+  const workflow = read('.github', 'workflows', 'macos-package.yml');
+  assert.match(workflow, /name: Prepare WorkDaddy\.app shell/);
+  assert.match(workflow, /bash scripts\/prepare-mac-app\.sh/);
+  assert.doesNotMatch(workflow, /WORKDADDY_APP_SHELL_URL/);
+  const prep = read('scripts', 'prepare-mac-app.sh');
+  assert.match(prep, /scripts\/macos-app/);
+  assert.match(prep, /chmod 755 "\$OUT\/Contents\/MacOS\/launcher"/);
+  const launcher = read('scripts', 'macos-app', 'launcher');
+  assert.match(launcher, /^PROFILE="workbuddy-cn"/m);
+  assert.match(launcher, /discover_workdaddy_workbuddy_app\(\) \{/);
+  assert.match(launcher, /is_workbuddy_cdp\(\) \{/);
+  assert.match(launcher, /export WBSWITCH_WORKBUDDY_BIN="\$APP_BIN"/);
+  assert.match(launcher, /<key>WBSWITCH_WORKBUDDY_BIN<\/key><string>\$\{APP_BIN\}<\/string>/);
+  assert.ok(fs.existsSync(path.join(repoRoot, 'scripts', 'macos-app', 'Info.plist')));
 });
 
 test('macOS CI builds both architectures in one job and uploads only when both exist', () => {
@@ -51,7 +69,6 @@ test('macOS CI builds both architectures in one job and uploads only when both e
   assert.match(workflow, /WORKDADDY_BUILD_PROFILE=workbuddy-cn/);
   assert.match(workflow, /WORKDADDY_BUILD_ARCH="\$arch"/);
   assert.match(workflow, /WORKDADDY_SKIP_FINDER=1/);
-  assert.ok(workflow.includes('vars.WORKDADDY_APP_SHELL_URL'));
   assert.ok(workflow.includes('WorkDaddy-${BUILD_VERSION}-arm64.dmg'));
   assert.ok(workflow.includes('WorkDaddy-${BUILD_VERSION}-x64.dmg'));
   assert.match(workflow, /name: Verify macOS artifacts/);

@@ -32,9 +32,9 @@
 
 ## R6 `WorkDaddy.app` 壳的来源
 
-- **Decision**: workflow 先检查工作区是否已有 `WorkDaddy.app`；没有则从仓库 Variable `WORKDADDY_APP_SHELL_URL` 下载 zip（zip 根含 `WorkDaddy.app`）解压；两者都没有则直接失败并输出可操作提示。
-- **Rationale**: `WorkDaddy.app` 是打包产物，不在 git 跟踪内，干净 checkout 默认没有；用仓库变量不把二进制塞回 git（FORK 历史已因体积移出发布包）。
-- **Alternatives considered**: 把 app 壳提交进仓库（体积大，和历史瘦身冲突，弃）；从上一个 GitHub Release 下载 dmg 解壳（首次发布/无 release 时不可用，未采用）。
+- **Decision**: 新增 `scripts/macos-app/launcher` + `scripts/macos-app/Info.plist` 模板与 `scripts/prepare-mac-app.sh`，macOS CI 每次运行现场生成 `WorkDaddy.app`；`build-mac-dmg.sh` 对没有 Mach-O 文件的纯脚本壳按架构无关处理。
+- **Rationale**: `WorkDaddy.app` 是纯脚本 app 壳（launcher 为 bash 脚本、`CFBundleExecutable=launcher`、本机 Node 运行 daemon），仓库存放源码模板即可由 CI 自包含打包，不依赖外部预构建二进制或仓库变量。
+- **Alternatives considered**: 把 app 壳提交进仓库（二进制体积大，弃）；从仓库 Variable `WORKDADDY_APP_SHELL_URL` 下载 zip（需要额外人工配置，弃）；从上游仓库获取（`babygoton/WorkDaddy` 已 404，弃）。
 
 ## R7 测试接缝
 

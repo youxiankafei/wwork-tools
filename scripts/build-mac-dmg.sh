@@ -63,22 +63,22 @@ if [ -n "$ARCH" ]; then
   find "$APP" -type f -exec file {} + 2>/dev/null | awk -F: '/Mach-O/ {print $1}' > "$MACHO_LIST"
   if [ ! -s "$MACHO_LIST" ]; then
     rm -f "$MACHO_LIST"
-    echo "错误：${APP} 中未找到 Mach-O 可执行文件，无法校验架构" >&2
-    exit 3
+    echo "==> 壳为脚本形态，无 Mach-O 文件，按架构无关处理"
+  else
+    while IFS= read -r macho; do
+      archs="$(lipo -archs "$macho" 2>/dev/null || true)"
+      case " ${archs} " in
+        *" ${ARCH_MACHO} "*) ;;
+        *)
+          rm -f "$MACHO_LIST"
+          echo "错误：${macho} 不含目标架构 ${ARCH}（实际: ${archs:-未知}）" >&2
+          exit 3
+          ;;
+      esac
+    done < "$MACHO_LIST"
+    rm -f "$MACHO_LIST"
+    echo "==> 壳架构校验通过: 全部 Mach-O 含 ${ARCH_MACHO}"
   fi
-  while IFS= read -r macho; do
-    archs="$(lipo -archs "$macho" 2>/dev/null || true)"
-    case " ${archs} " in
-      *" ${ARCH_MACHO} "*) ;;
-      *)
-        rm -f "$MACHO_LIST"
-        echo "错误：${macho} 不含目标架构 ${ARCH}（实际: ${archs:-未知}）" >&2
-        exit 3
-        ;;
-    esac
-  done < "$MACHO_LIST"
-  rm -f "$MACHO_LIST"
-  echo "==> 壳架构校验通过: 全部 Mach-O 含 ${ARCH_MACHO}"
 fi
 
 # Synchronize source into a temporary shell; keep the reusable app untouched.

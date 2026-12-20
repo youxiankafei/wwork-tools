@@ -3,7 +3,7 @@
 ## 前置
 
 - 分支已同步 `origin/master`（`scripts/daemon.js` 的 `DAEMON_VERSION = '1.2.273'`）。
-- 仓库 Settings → Variables 配置 `WORKDADDY_APP_SHELL_URL`，指向含 `WorkDaddy.app` 的 zip（含 arm64 与 x86_64 两种 Mach-O 架构）。本地若已有 `WorkDaddy.app` 可跳过。
+- macOS app 壳由仓库内 `scripts/macos-app/{Info.plist,launcher}` 模板经 `scripts/prepare-mac-app.sh` 生成，无需额外变量或预构建壳。
 
 ## 本地静态检查
 
@@ -33,7 +33,7 @@ Get-ChildItem release/windows
 2. 下载 `WorkDaddy-Windows-1.2.273`，文件列表恰好 `WorkDaddy-Setup-1.2.273.exe`。
 3. 触发 `macos-package`（`workflow_dispatch`，版本留空或填 `1.2.273`）。
 4. 下载 `WorkDaddy-macOS-1.2.273`，文件列表恰好 `WorkDaddy-1.2.273-arm64.dmg` 与 `WorkDaddy-1.2.273-x64.dmg`。
-5. 失败路径抽查：临时清空 `WORKDADDY_APP_SHELL_URL` 并确保无 `WorkDaddy.app`，mac 流程应在构建前失败且无 artifact。
+5. 失败路径抽查：临时改坏 `scripts/macos-app/launcher` 语法，mac 流程应在生成产物前失败且无 artifact。
 
 ## 包内校验（下载后）
 
