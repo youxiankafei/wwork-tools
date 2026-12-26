@@ -13305,6 +13305,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 面板还不可见时应用最新到期顺序；首次加载/切换后的积分批次另行校正一次。
       if (newlyOpened && CAPS.accounts) {
         state.activityRetryUsed = false;
+        if (typeof armActivityCooldown === 'function') {
+          var savedCooldown = readActivityCooldown();
+          if (savedCooldown > 0) armActivityCooldown(savedCooldown);
+        }
         sortAccountsByCreditExpiry();
         reorderAccountCards();
         // typeof 守卫：源码片段式测试环境只注入面板段，未带上锚定函数。
@@ -19146,10 +19150,63 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var activityBatchPromise = null;
     var activityBatchPending = false;
     var activityRetryTimer = null;
+
+    // 上游限流冷却（daemon 返回 retryAt / retryAfterMs）：窗口结束前不发新的活动请求。
+    // 冷却写到 sessionStorage，重开面板后仍然生效；只存“还剩多久”，不存绝对时间戳。
+    var ACTIVITY_COOLDOWN_KEY = 'wbs.activityCooldownUntil';
+    var ACTIVITY_COOLDOWN_MAX_MS = 600000;
+    var activityCooldownUntilMs = 0;
+    function readActivityCooldown() {
+      try {
+        var saved = Number(sessionStorage.getItem(ACTIVITY_COOLDOWN_KEY) || 0);
+        return Number.isFinite(saved) && saved > Date.now() ? Math.min(ACTIVITY_COOLDOWN_MAX_MS, saved - Date.now()) : 0;
+      } catch (_) { return 0; }
+    }
+    function saveActivityCooldown(remainingMs) {
+      try {
+        if (remainingMs > 0) sessionStorage.setItem(ACTIVITY_COOLDOWN_KEY, String(Date.now() + remainingMs));
+      } catch (_) {}
+    }
+    function armActivityCooldown(remainingMs) {
+      var ms = Math.min(ACTIVITY_COOLDOWN_MAX_MS, Math.max(0, Number(remainingMs) || 0));
+      if (!ms) return 0;
+      activityCooldownUntilMs = Math.max(activityCooldownUntilMs || 0, Date.now() + ms);
+      saveActivityCooldown(Math.max(0, activityCooldownUntilMs - Date.now()));
+      return ms;
+    }
+    function activityCooldownRemaining() {
+      return Math.max(0, (activityCooldownUntilMs || 0) - Date.now());
+    }
+    function noteUpstreamCooldown(error) {
+      var payload = error && error.payload;
+      if (!payload || typeof payload !== 'object') return;
+      var ms = Number(payload.retryAfterMs) || 0;
+      if (!ms && payload.retryAt) ms = Number(payload.retryAt) - Date.now();
+      if (ms > 0) armActivityCooldown(ms);
+    }
+    function retryAtForTodayFailure(today) {
+      var now = Date.now();
+      if (today && today.expired === true) return now + 300000;
+      if (today && (today.retryAfterMs || today.retryAt)) {
+        var ms = Number(today.retryAfterMs) || (Number(today.retryAt) - now);
+        if (ms > 0) armActivityCooldown(ms);
+      }
+      return now + 30100;
+    }
+
     function fetchActivityForAccounts() {
       if (!alive || WBS_PROFILE_IS_AI || !state.open || !CAPS.accounts) return;
       clearTimeout(activityRetryTimer);
+      activityRetryTimer = null;
       var runId = ++state.activityRunId;
+      var cool = activityCooldownRemaining();
+      if (cool > 0) {
+        activityRetryTimer = setBuildTimeout(function () {
+          activityRetryTimer = null;
+          if (alive && state.open && runId === state.activityRunId) fetchActivityForAccounts();
+        }, cool);
+        return;
+      }
       // 快速重开时先让上一批在途请求结束，跨批次也最多两个并发。
       if (activityBatchPromise) { activityBatchPending = true; return; }
       var accounts = state.accounts.slice();
@@ -19160,13 +19217,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var account = accounts[next++];
         return api('/api/growth/streak', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: account.uid }) })
           .then(function (result) { return result.activityStreak; })
-          .catch(function () { return { days: null, status: 'unavailable' }; })
+          .catch(function (error) {
+            noteUpstreamCooldown(error);
+            return { days: null, status: 'unavailable' };
+          })
           .then(function (value) {
             if (!alive || !state.open || runId !== state.activityRunId) return;
             // Keep two workers, each with one request at a time. This endpoint
             // only reads the backend record; it never sends a prompt or checks in.
             return api('/api/growth/today-active', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: account.uid }) })
-              .catch(function () { return null; })
+              .catch(function (error) {
+                noteUpstreamCooldown(error);
+                return null;
+              })
               .then(function (today) { return { streak: value, today: today }; });
           })
           .then(function (result) {
@@ -19175,7 +19238,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             if (!current) return;
             var value = result.streak;
             current.growthTodayActive = result.today;
-            if (!result.today || result.today.ok !== true) retryAt = Math.max(retryAt, Date.now() + 30100);
+            if (!result.today || result.today.ok !== true) {
+              retryAt = Math.max(retryAt, retryAtForTodayFailure(result.today));
+            } else if (result.today.expired === true) {
+              retryAt = Math.max(retryAt, Date.now() + 300000);
+            }
             if (!isKnownActivityStreak(value)) {
               // daemon 对失败退避 30 秒：到期后再重试，避免重开面板时反复命中失败缓存。
               retryAt = Math.max(retryAt, (Number(value && value.fetchedAt) || Date.now()) + 30100);
@@ -19200,9 +19267,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           fetchActivityForAccounts();
           return;
         }
-        if (!alive || !state.open || runId !== state.activityRunId || !retryAt || state.activityRetryUsed) return;
+        if (!alive || !state.open || runId !== state.activityRunId) return;
+        var cool = activityCooldownRemaining();
+        if (cool > 0) retryAt = Math.max(retryAt, Date.now() + cool);
+        if (!retryAt || state.activityRetryUsed) return;
+        // 每次打开面板只自动重排一次；之后的恢复交给 60 秒轮询或下一次重开，
+        // 避免持续失败时在后台无限重试。
         state.activityRetryUsed = true;
+        clearTimeout(activityRetryTimer);
         activityRetryTimer = setBuildTimeout(function () {
+          activityRetryTimer = null;
           if (alive && state.open && runId === state.activityRunId) fetchActivityForAccounts();
         }, Math.max(0, retryAt - Date.now()));
       });

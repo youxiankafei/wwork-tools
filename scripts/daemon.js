@@ -178,6 +178,8 @@ const {
   normalizeTimestamp: normalizeTokenTimestamp,
 } = require('./token-refresh.js');
 const { fetchGrowthTodayActive, activateGrowthAccount, fetchGrowthStreak, claimGrowthStreakReward, createGrowthStreakCache } = require('./growth-active.js');
+const { createGrowthTodayActiveCache } = require('./growth-active.js');
+const { upstreamError, parseRetryAfter } = require('./growth-upstream.js');
 const {
   createDailyProgressCache,
   fetchDailyProgress,
@@ -4112,6 +4114,13 @@ const growthStreakCache = createGrowthStreakCache(async (uid) => {
   const auth = raw && raw.auth || {};
   return fetchGrowthStreak(wdCompatAuthToken(auth), { apiHost: PROFILE.apiHost });
 });
+const growthTodayActiveCache = createGrowthTodayActiveCache(async (uid) => {
+  const raw = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(accountBackupFile(uid), 'utf8'))); // [wd-compat]
+  const auth = raw && raw.auth || {};
+  const token = wdCompatAuthToken(auth);
+  if (!token) throw new Error('备份中无 accessToken');
+  return fetchGrowthTodayActive(token, { apiHost: PROFILE.apiHost });
+});
 const dailyProgressCache = createDailyProgressCache(async (uid) => {
   const raw = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(accountBackupFile(uid), 'utf8'))); // [wd-compat]
   const auth = raw && raw.auth || {};
@@ -4149,9 +4158,17 @@ async function automationAccountStatus(account, fields) {
     result.checkin = { today: !!(hit && hit.date === today && hit.ok && (hit.verified === true || classifyCheckinResult({ httpOk: true, code: hit.code, message: hit.message }).ok)), verified: !!(hit && hit.date === today && hit.verified === true), source: mark ? 'sqlite' : 'cache' };
   }
   if (wanted.includes('activity.today')) {
-    const token = wdCompatAuthToken(auth);
-    if (!token) throw new Error('备份中无 accessToken');
-    result.activity = Object.assign({ source: 'server' }, await fetchGrowthTodayActive(token, { apiHost: PROFILE.apiHost }));
+    // 走共享缓存，避免自动化逐账号直连上游把 429 冷却打穿；查询失败保持
+    // 原先的抛错语义，仅带出限流/退避信息供调用方决策。
+    const cached = await growthTodayActiveCache.get(target.uid);
+    if (!cached || cached.ok !== true) {
+      const error = cached && cached.rateLimited
+        ? upstreamError(429, cached.retryAfterMs || 0, cached.error || '今日活跃查询失败', cached.retryAt)
+        : new Error(cached && cached.error || '今日活跃查询失败');
+      if (cached && cached.expired) error.expired = true;
+      throw error;
+    }
+    result.activity = Object.assign({ source: 'server' }, cached);
   }
   if (wanted.includes('activity.streak')) {
     const streak = await growthStreakCache.get(target.uid);
@@ -13774,7 +13791,14 @@ function handleApi(req, res) {
         }
       };
       await Promise.all(Array.from({ length: Math.min(3, requested.length) }, worker));
-      return json(res, 200, { ok: true, results });
+      // Results carry their own retry hints; a daemon-wide cooldown must not
+      // blame accounts whose failure was an ordinary timeout.
+      const retryAt = results.reduce((latest, result) => Math.max(latest, Number(result && result.retryAt) || 0), 0);
+      return json(res, 200, {
+        ok: true,
+        results,
+        ...(retryAt > 0 ? { rateLimited: true, retryAfterMs: Math.max(0, retryAt - Date.now()), retryAt } : {}),
+      });
     });
   }
 
@@ -13831,6 +13855,9 @@ function handleApi(req, res) {
         }
         log(`[growth] 账号 ${uid} 领取连续登录 ${tier} 奖励失败: ${redactDiagnosticText(error && error.message || error, 160)}`);
         if (error && error.expired) return json(res, 401, { ok: false, expired: true, error: '登录身份过期' });
+        if (error && error.rateLimited) {
+          return json(res, 429, { ok: false, uid, tier, rateLimited: true, retryAfterMs: error.retryAfterMs, retryAt: error.retryAt, error: '上游限流，请稍后再试' });
+        }
         return json(res, 500, { ok: false, uid, tier, error: error && error.message || '连续登录奖励领取失败' });
       }
     });
@@ -13845,11 +13872,13 @@ function handleApi(req, res) {
       try {
         const file = accountBackupFile(uid);
         if (!fs.existsSync(file)) return json(res, 404, { ok: false, error: '账号备份不存在' });
-        const j = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(file, 'utf8'))); // [wd-compat]
-        const tk = wdCompatAuthToken(j.auth);
-        if (!tk) return json(res, 400, { ok: false, error: '备份中无 accessToken' });
-        const today = await fetchGrowthTodayActive(tk, { apiHost: PROFILE.apiHost });
-        return json(res, 200, { ok: true, uid, ...today });
+        const today = await growthTodayActiveCache.get(uid);
+        if (today && today.ok === true) {
+          return json(res, 200, { ok: true, uid, ...today });
+        }
+        log(`[growth] 查询 ${uid} 今日活跃失败: ${today && today.error || '未知错误'}`);
+        if (today && today.expired) return json(res, 401, { ok: false, expired: true, error: '登录身份过期' });
+        return json(res, 200, { ok: false, uid, ...(today || { status: 'unavailable' }) });
       } catch (e) {
         log(`[growth] 查询 ${uid} 今日活跃失败: ${e.message}`);
         return json(res, 500, { ok: false, error: e.message });
@@ -13870,6 +13899,7 @@ function handleApi(req, res) {
         const j = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(file, 'utf8'))); // [wd-compat]
         const tk = wdCompatAuthToken(j.auth);
         if (!tk) return json(res, 400, { ok: false, error: '备份中无 accessToken' });
+        // 激活前后都要读上游真实状态：缓存只用于面板展示，不能用来判定“已活跃”。
         const before = await fetchGrowthTodayActive(tk, { apiHost: PROFILE.apiHost });
         if (before.is_active) return json(res, 200, { ok: true, uid, activated: false, alreadyActive: true, ...before });
         const created = await activateGrowthAccount(tk, { apiHost: PROFILE.apiHost });
@@ -13879,6 +13909,8 @@ function handleApi(req, res) {
           if (after.is_active || attempt === 2) break;
           await new Promise((resolve) => setTimeout(resolve, 500));
         }
+        // 激活会改变今日活跃状态，旧的活跃/连续天数缓存必须立即失效。
+        growthTodayActiveCache.clear(uid);
         log(`[growth] 账号 ${uid} 已通过独立会话发起活跃探测（active=${after.is_active}）`);
         return json(res, 200, { ok: true, uid, activated: after.is_active, alreadyActive: false, conversationId: created.conversationId, ...after });
       } catch (e) {

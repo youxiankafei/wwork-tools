@@ -1,8 +1,11 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { defaultLimiter, upstreamError } = require('./growth-upstream.js');
 
 const GROWTH_ACTIVE_TIMEOUT_MS = 12000;
+const GROWTH_TODAY_ACTIVE_TTL_MS = 300000;
+const GROWTH_TODAY_ACTIVE_FAIL_TTL_MS = 30000;
 const GROWTH_SESSION_TIMEOUT_MS = 30000;
 const DEFAULT_GROWTH_PROMPT = '你好';
 const DEFAULT_GROWTH_MODEL = 'deepseek-r1';
@@ -22,21 +25,32 @@ function responseData(payload) {
   return payload;
 }
 
-async function readJsonResponse(response, label) {
-  const text = await response.text();
+function httpErrorLabel(status, payload, label) {
+  const message = payload && (payload.msg || payload.message || payload.error);
+  return `${label}接口 HTTP ${status}${message ? `: ${message}` : ''}`;
+}
+
+function payloadError(payload, label) {
+  if (!payload || payload.code === undefined || payload.code === null || payload.code === 0) return null;
+  return upstreamError(payload.code === 401 || payload.code === 403 ? Number(payload.code) : 0, 0, payload.msg || payload.message || `${label}接口 code=${payload.code}`);
+}
+
+function parseJsonText(text, label) {
   let payload;
   try {
     payload = JSON.parse(text);
   } catch (_) {
     throw new Error(`${label}接口返回了无法解析的数据`);
   }
-  if (!response.ok) {
-    const message = payload && (payload.msg || payload.message || payload.error);
-    throw new Error(`${label}接口 HTTP ${response.status}${message ? `: ${message}` : ''}`);
-  }
-  if (payload && payload.code !== undefined && payload.code !== null && payload.code !== 0) {
-    throw new Error(payload.msg || payload.message || `${label}接口 code=${payload.code}`);
-  }
+  return payload;
+}
+
+async function readJsonResponse(response, label) {
+  const text = await response.text();
+  const payload = parseJsonText(text, label);
+  if (!response.ok) throw new Error(httpErrorLabel(response.status, payload, label));
+  const error = payloadError(payload, label);
+  if (error) throw error;
   return responseData(payload);
 }
 
@@ -137,10 +151,20 @@ async function activateGrowthAccount(accessToken, options = {}) {
     else entry.resolve(payload.result);
   };
 
+  const limiter = options.limiter || defaultLimiter(apiHost);
   const requestJson = async (url, init = {}) => {
     try {
-      const response = await fetchImpl(url, Object.assign({ signal: signalState.controller.signal }, init));
-      return await readJsonResponse(response, '会话');
+      return await limiter.fetchThrough(fetchImpl, url, Object.assign({ signal: signalState.controller.signal }, init), {
+        consume: async (response) => {
+          const payload = parseJsonText(await response.text(), '会话');
+          if (!response.ok) throw new Error(httpErrorLabel(response.status, payload, '会话'));
+          const error = payloadError(payload, '会话');
+          if (error) throw error;
+          return responseData(payload);
+        },
+        // Writes that open a conversation must not be queued behind a long cooldown.
+        maxWaitMs: 0,
+      });
     } catch (error) {
       if (error && error.name === 'AbortError') throw new Error('成长会话请求超时');
       throw error;
@@ -159,6 +183,8 @@ async function activateGrowthAccount(accessToken, options = {}) {
     // A transport error may happen before the caller reaches the await below.
     // Attach a sink so the timeout/rejection cannot become an unhandled rejection.
     responsePromise.catch(() => {});
+    // ACP runs on the gateway's own endpoint, not the growth API host, so it
+    // bypasses the growth limiter and keeps its own SSE lifetime.
     const response = await fetchImpl(endpoint, {
       method: 'POST',
       headers: requestHeaders(apiHost, runtimeToken, {
@@ -303,8 +329,9 @@ async function fetchGrowthTodayActive(accessToken, options = {}) {
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const limiter = options.limiter || defaultLimiter(apiHost);
   try {
-    const response = await fetchImpl(`${apiHost}/activity/growth/heatmap`, {
+    return await limiter.fetchThrough(fetchImpl, `${apiHost}/activity/growth/heatmap`, {
       method: 'GET',
       headers: {
         accept: 'application/json, text/plain, */*',
@@ -314,26 +341,23 @@ async function fetchGrowthTodayActive(accessToken, options = {}) {
         authorization: `Bearer ${accessToken}`,
       },
       signal: controller.signal,
+    }, {
+      consume: async (response) => {
+        const text = await response.text();
+        const payload = parseJsonText(text, '成长活跃');
+        if (!response.ok) throw new Error(httpErrorLabel(response.status, payload, '成长活跃'));
+        const error = payloadError(payload, '成长活跃');
+        if (error) throw error;
+        const today = payload.data && typeof payload.data === 'object' ? payload.data.today : null;
+        if (!today || typeof today !== 'object') throw new Error('成长活跃接口缺少 data.today');
+        return {
+          is_active: today.is_active === true,
+          date: typeof today.date === 'string' ? today.date : null,
+          score: Number.isFinite(Number(today.score)) ? Number(today.score) : null,
+          status_text: typeof today.status_text === 'string' ? today.status_text : '',
+        };
+      },
     });
-    const text = await response.text();
-    let payload;
-    try {
-      payload = JSON.parse(text);
-    } catch (_) {
-      throw new Error('成长活跃接口返回了无法解析的数据');
-    }
-    if (!response.ok) throw new Error(`成长活跃接口 HTTP ${response.status}`);
-    if (payload.code !== 0 && payload.code !== undefined && payload.code !== null) {
-      throw new Error(payload.msg || `成长活跃接口 code=${payload.code}`);
-    }
-    const today = payload.data && typeof payload.data === 'object' ? payload.data.today : null;
-    if (!today || typeof today !== 'object') throw new Error('成长活跃接口缺少 data.today');
-    return {
-      is_active: today.is_active === true,
-      date: typeof today.date === 'string' ? today.date : null,
-      score: Number.isFinite(Number(today.score)) ? Number(today.score) : null,
-      status_text: typeof today.status_text === 'string' ? today.status_text : '',
-    };
   } catch (error) {
     if (error && error.name === 'AbortError') throw new Error('成长活跃接口请求超时');
     throw error;
@@ -349,12 +373,21 @@ async function fetchGrowthStreak(accessToken, options = {}) {
   if (!accessToken || typeof fetchImpl !== 'function') throw new Error('成长活跃查询参数不完整');
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : GROWTH_ACTIVE_TIMEOUT_MS;
   const { controller, timer } = timeoutSignal(timeoutMs);
+  const limiter = options.limiter || defaultLimiter(apiHost);
   try {
-    const response = await fetchImpl(`${apiHost}/activity/growth/streak`, {
+    const data = await limiter.fetchThrough(fetchImpl, `${apiHost}/activity/growth/streak`, {
       method: 'GET', redirect: 'error', signal: controller.signal,
       headers: requestHeaders(apiHost, accessToken, { referer: `${apiHost}/profile/growth-center` }),
+    }, {
+      consume: async (response) => {
+        const payload = parseJsonText(await response.text(), '成长活跃');
+        if (!response.ok) throw new Error(httpErrorLabel(response.status, payload, '成长活跃'));
+        if (payload && payload.code !== undefined && payload.code !== null && payload.code !== 0) {
+          throw new Error(payload.msg || payload.message || `成长活跃接口 code=${payload.code}`);
+        }
+        return responseData(payload);
+      },
     });
-    const data = await readJsonResponse(response, '成长活跃');
     const days = data && data.streak && data.streak.days;
     if (!Number.isSafeInteger(days) || days < 0) throw new Error('成长活跃接口缺少有效连续天数');
     const streak = data.streak || {};
@@ -410,44 +443,43 @@ async function claimGrowthStreakReward(accessToken, tier, options = {}) {
     : `redeem-${crypto.randomUUID()}`;
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : GROWTH_ACTIVE_TIMEOUT_MS;
   const { controller, timer } = timeoutSignal(timeoutMs);
+  const limiter = options.limiter || defaultLimiter(apiHost);
   try {
-    const response = await fetchImpl(`${apiHost}/activity/growth/redeem`, {
+    return await limiter.fetchThrough(fetchImpl, `${apiHost}/activity/growth/redeem`, {
       method: 'POST',
       redirect: 'error',
       signal: controller.signal,
       headers: requestHeaders(apiHost, accessToken, { referer: `${apiHost}/profile/growth-center` }),
       body: JSON.stringify({ tier: key, client_token: clientToken }),
+    }, {
+      consume: async (response) => {
+        const payload = parseJsonText(await response.text(), '连续登录奖励');
+        if (!response.ok) {
+          const message = String(payload && (payload.msg || payload.message) || `连续登录奖励接口 HTTP ${response.status}`);
+          const error = upstreamError(response.status, 0, message);
+          // 409 means this tier was already redeemed in the current window. CN
+          // returns it as 「该档位本月已兑换」, so the status - not the wording -
+          // decides; only duplicate wording appears on some builds.
+          error.duplicate = response.status === 409;
+          throw error;
+        }
+        if (payload && payload.code !== undefined && payload.code !== null && payload.code !== 0) {
+          const error = upstreamError(0, 0, payload.msg || payload.message || `连续登录奖励接口 code=${payload.code}`);
+          error.status = response.status;
+          error.expired = payload.code === 401 || payload.code === 403;
+          throw error;
+        }
+        const data = payload && payload.data && typeof payload.data === 'object' ? payload.data : {};
+        return {
+          tier: key,
+          credits: tierRewardCount(data.credit_granted, 0),
+          energy: tierRewardCount(data.energy_granted, 0),
+          cards: tierRewardCount(data.cards_granted, 0),
+          cardsOverflow: tierRewardCount(data.cards_overflow, 0),
+          chances: tierRewardCount(data.chances_granted, 0),
+        };
+      },
     });
-    const text = await response.text();
-    let payload;
-    try { payload = JSON.parse(text); }
-    catch (_) { throw new Error('连续登录奖励接口返回了无法解析的数据'); }
-    if (!response.ok) {
-      const message = String(payload && (payload.msg || payload.message) || `连续登录奖励接口 HTTP ${response.status}`);
-      const error = new Error(message);
-      error.status = response.status;
-      // 409 means this tier was already redeemed in the current window. CN
-      // returns it as 「该档位本月已兑换」, so the status - not the wording -
-      // decides; only duplicate wording appears on some builds.
-      error.duplicate = response.status === 409;
-      error.expired = response.status === 401 || response.status === 403;
-      throw error;
-    }
-    if (payload && payload.code !== undefined && payload.code !== null && payload.code !== 0) {
-      const error = new Error(payload.msg || payload.message || `连续登录奖励接口 code=${payload.code}`);
-      error.status = response.status;
-      error.expired = payload.code === 401 || payload.code === 403;
-      throw error;
-    }
-    const data = payload && payload.data && typeof payload.data === 'object' ? payload.data : {};
-    return {
-      tier: key,
-      credits: tierRewardCount(data.credit_granted, 0),
-      energy: tierRewardCount(data.energy_granted, 0),
-      cards: tierRewardCount(data.cards_granted, 0),
-      cardsOverflow: tierRewardCount(data.cards_overflow, 0),
-      chances: tierRewardCount(data.chances_granted, 0),
-    };
   } catch (error) {
     if (error && error.name === 'AbortError') throw new Error('连续登录奖励请求超时');
     throw error;
@@ -488,4 +520,69 @@ function createGrowthStreakCache(load, options = {}) {
   return { get, peek };
 }
 
-module.exports = { fetchGrowthTodayActive, activateGrowthAccount, fetchGrowthStreak, claimGrowthStreakReward, createGrowthStreakCache };
+/**
+ * Caches today-active reads per account and coalesces concurrent loads. Failures
+ * back off for 30 seconds; 401/403 are cached separately so an expired login is
+ * not mistaken for a transient outage.
+ */
+function createGrowthTodayActiveCache(load, options = {}) {
+  const now = options.now || Date.now;
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : GROWTH_TODAY_ACTIVE_TTL_MS;
+  const failTtlMs = Number.isFinite(options.failTtlMs) && options.failTtlMs > 0 ? options.failTtlMs : GROWTH_TODAY_ACTIVE_FAIL_TTL_MS;
+  const entries = new Map();
+  const pending = new Map();
+  const peek = (uid) => {
+    const entry = entries.get(uid);
+    if (!entry || now() >= entry.expiresAt) return null;
+    return entry.status === 'ready' ? { ok: true, status: 'ready', ...entry.value, fetchedAt: entry.startedAt } : null;
+  };
+  /** Latest failure record (including cooldown details) while still valid. */
+  const peekFailure = (uid) => {
+    const entry = entries.get(uid);
+    if (!entry || entry.status === 'ready' || now() >= entry.expiresAt) return null;
+    return { ...entry.failure, expiresAt: entry.expiresAt };
+  };
+  const get = (uid, detail = {}) => {
+    const hit = detail.force === true ? null : peek(uid);
+    if (hit) return Promise.resolve(hit);
+    if (pending.has(uid)) {
+      if (detail.force === true) return pending.get(uid).then(() => get(uid, { force: true }), () => get(uid, { force: true }));
+      return pending.get(uid);
+    }
+    const startedAt = now();
+    const request = Promise.resolve().then(() => load(uid)).then((value) => {
+      const ready = { ok: true, status: 'ready', ...value, fetchedAt: startedAt };
+      entries.set(uid, { status: 'ready', value, startedAt, expiresAt: startedAt + ttlMs });
+      if (entries.size > 500) entries.delete(entries.keys().next().value);
+      return ready;
+    }).catch((error) => {
+      const cooldownUntil = error && error.rateLimited && error.retryAt ? Number(error.retryAt) : 0;
+      const expiresAt = cooldownUntil > 0 ? Math.max(now() + failTtlMs, cooldownUntil) : now() + failTtlMs;
+      const failure = {
+        ok: false,
+        status: 'unavailable',
+        expired: !!(error && error.expired),
+        rateLimited: !!(error && error.rateLimited),
+        error: String(error && error.message || '今日活跃查询失败').slice(0, 160),
+        fetchedAt: startedAt,
+        ...(error && error.retryAfterMs ? { retryAfterMs: error.retryAfterMs } : {}),
+        ...(cooldownUntil > 0 ? { retryAt: cooldownUntil } : {}),
+      };
+      entries.set(uid, { status: 'unavailable', startedAt, expiresAt, failure });
+      if (entries.size > 500) entries.delete(entries.keys().next().value);
+      return failure;
+    }).finally(() => pending.delete(uid));
+    pending.set(uid, request);
+    return request;
+  };
+  return { get, peek, peekFailure, clear: (uid) => entries.delete(uid) };
+}
+
+module.exports = {
+  fetchGrowthTodayActive,
+  activateGrowthAccount,
+  fetchGrowthStreak,
+  claimGrowthStreakReward,
+  createGrowthStreakCache,
+  createGrowthTodayActiveCache,
+};

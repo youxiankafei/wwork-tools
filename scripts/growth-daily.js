@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { defaultLimiter } = require('./growth-upstream.js');
 
 const REQUEST_TIMEOUT_MS = 12000;
 const AUTOMATABLE_TASK_CODES = new Set([
@@ -121,28 +122,51 @@ function requestHeaders(apiHost, accessToken) {
   };
 }
 
+function growthLimiter(options) {
+  return (options && options.limiter) || defaultLimiter(options && options.apiHost);
+}
+
+function parseError(text, label) {
+  let payload;
+  try { payload = JSON.parse(text); }
+  catch (_) { throw new Error(`${label}接口返回了无法解析的数据`); }
+  return payload;
+}
+
+/** Shared GET helper: limiter, Retry-After, and path fallback all in one place. */
 async function fetchJson(apiHost, accessToken, paths, options) {
   let lastError;
   for (const endpoint of paths) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+    let result;
+    let failure = null;
     try {
-      const response = await options.fetchImpl(`${apiHost}${endpoint}`, {
+      result = await growthLimiter(options).fetchThrough(options.fetchImpl, `${apiHost}${endpoint}`, {
         method: 'GET',
         redirect: 'error',
         signal: controller.signal,
         headers: requestHeaders(apiHost, accessToken),
+      }, {
+        consume: async (response) => {
+          const payload = parseError(await response.text(), '成长中心');
+          if (!response.ok) {
+            const error = new Error(`成长中心接口 HTTP ${response.status}`);
+            error.status = response.status;
+            throw error;
+          }
+          if (payload && payload.code !== 0 && payload.code !== undefined && payload.code !== null) throw new Error(payload.msg || `成长中心接口 code=${payload.code}`);
+          return payload && payload.data && typeof payload.data === 'object' ? payload.data : {};
+        },
       });
-      const text = await response.text();
-      let payload;
-      try { payload = JSON.parse(text); }
-      catch (_) { throw new Error('成长中心接口返回了无法解析的数据'); }
-      if (!response.ok) throw new Error(`成长中心接口 HTTP ${response.status}`);
-      if (payload.code !== 0 && payload.code !== undefined && payload.code !== null) throw new Error(payload.msg || `成长中心接口 code=${payload.code}`);
-      return payload.data && typeof payload.data === 'object' ? payload.data : {};
     } catch (error) {
+      failure = error;
       lastError = error && error.name === 'AbortError' ? new Error('成长中心接口请求超时') : error;
     } finally { clearTimeout(timer); }
+    if (!failure) return result;
+    // Only a missing/404 alias justifies the next path; 429 or an auth
+    // failure is global and must not trigger another upstream request.
+    if (failure.rateLimited || failure.expired || failure.status !== 404) break;
   }
   throw lastError || new Error('成长中心接口请求失败');
 }
@@ -160,20 +184,20 @@ async function postGrowthJson(accessToken, endpoint, body, label, options = {}) 
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : REQUEST_TIMEOUT_MS;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetchImpl(`${apiHost}${endpoint}`, {
+    return await growthLimiter(options).fetchThrough(fetchImpl, `${apiHost}${endpoint}`, {
       method: 'POST',
       redirect: 'error',
       signal: controller.signal,
       headers: { ...requestHeaders(apiHost, accessToken), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    }, {
+      consume: async (response) => {
+        const payload = parseError(await response.text(), label);
+        if (!response.ok) throw new Error(payload.msg || `${label}接口 HTTP ${response.status}`);
+        if (payload.code !== 0) throw new Error(payload.msg || `${label}接口 code=${payload.code}`);
+        return payload.data && typeof payload.data === 'object' ? payload.data : {};
+      },
     });
-    const text = await response.text();
-    let payload;
-    try { payload = JSON.parse(text); }
-    catch (_) { throw new Error(`${label}接口返回了无法解析的数据`); }
-    if (!response.ok) throw new Error(payload.msg || `${label}接口 HTTP ${response.status}`);
-    if (payload.code !== 0) throw new Error(payload.msg || `${label}接口 code=${payload.code}`);
-    return payload.data && typeof payload.data === 'object' ? payload.data : {};
   } catch (error) {
     if (error && error.name === 'AbortError') throw new Error(`${label}请求超时`);
     throw error;
@@ -227,20 +251,20 @@ async function acceptGrowthTasks(accessToken, taskCodes, options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : REQUEST_TIMEOUT_MS;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetchImpl(`${apiHost}/activity/growth/tasks/accept`, {
+    return await growthLimiter(options).fetchThrough(fetchImpl, `${apiHost}/activity/growth/tasks/accept`, {
       method: 'POST',
       redirect: 'error',
       signal: controller.signal,
       headers: { ...requestHeaders(apiHost, accessToken), 'content-type': 'application/json' },
       body: JSON.stringify({ task_codes: codes }),
+    }, {
+      consume: async (response) => {
+        const payload = parseError(await response.text(), '成长任务接取');
+        if (!response.ok) throw new Error(payload.msg || `成长任务接取接口 HTTP ${response.status}`);
+        if (payload.code !== 0) throw new Error(payload.msg || `成长任务接取接口 code=${payload.code}`);
+        return payload.data && typeof payload.data === 'object' ? payload.data : {};
+      },
     });
-    const text = await response.text();
-    let payload;
-    try { payload = JSON.parse(text); }
-    catch (_) { throw new Error('成长任务接取接口返回了无法解析的数据'); }
-    if (!response.ok) throw new Error(payload.msg || `成长任务接取接口 HTTP ${response.status}`);
-    if (payload.code !== 0) throw new Error(payload.msg || `成长任务接取接口 code=${payload.code}`);
-    return payload.data && typeof payload.data === 'object' ? payload.data : {};
   } catch (error) {
     if (error && error.name === 'AbortError') throw new Error('成长任务接取请求超时');
     throw error;
@@ -257,20 +281,20 @@ async function claimBuddyTravelReward(accessToken, options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : REQUEST_TIMEOUT_MS;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetchImpl(`${apiHost}/activity/growth/buddy/travel/claim`, {
+    return await growthLimiter(options).fetchThrough(fetchImpl, `${apiHost}/activity/growth/buddy/travel/claim`, {
       method: 'POST',
       redirect: 'error',
       signal: controller.signal,
       headers: { ...requestHeaders(apiHost, accessToken), 'content-type': 'application/json' },
       body: JSON.stringify({}),
+    }, {
+      consume: async (response) => {
+        const payload = parseError(await response.text(), 'Buddy 旅行领奖');
+        if (!response.ok) throw new Error(payload.msg || `Buddy 旅行领奖接口 HTTP ${response.status}`);
+        if (payload.code !== 0) throw new Error(payload.msg || `Buddy 旅行领奖接口 code=${payload.code}`);
+        return payload.data && typeof payload.data === 'object' ? payload.data : {};
+      },
     });
-    const text = await response.text();
-    let payload;
-    try { payload = JSON.parse(text); }
-    catch (_) { throw new Error('Buddy 旅行领奖接口返回了无法解析的数据'); }
-    if (!response.ok) throw new Error(payload.msg || `Buddy 旅行领奖接口 HTTP ${response.status}`);
-    if (payload.code !== 0) throw new Error(payload.msg || `Buddy 旅行领奖接口 code=${payload.code}`);
-    return payload.data && typeof payload.data === 'object' ? payload.data : {};
   } catch (error) {
     if (error && error.name === 'AbortError') throw new Error('Buddy 旅行领奖请求超时');
     throw error;
@@ -285,6 +309,7 @@ async function departBuddyTravel(accessToken, options = {}) {
   if (!accessToken || typeof fetchImpl !== 'function') throw new Error('Buddy 旅行派出参数不完整');
   const requestOptions = {
     fetchImpl,
+    limiter: options.limiter,
     timeoutMs: Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : REQUEST_TIMEOUT_MS,
   };
   const config = await fetchJson(apiHost, accessToken, ['/v2/activity/growth/buddy/travel/config'], requestOptions);
@@ -294,6 +319,7 @@ async function departBuddyTravel(accessToken, options = {}) {
   return postGrowthJson(accessToken, '/v2/activity/growth/buddy/travel/depart', { location_id: location.id }, '派出 Buddy 旅行', {
     apiHost,
     fetchImpl,
+    limiter: options.limiter,
     timeoutMs: requestOptions.timeoutMs,
   });
 }
@@ -311,16 +337,31 @@ async function fetchDailyProgress(accessToken, options = {}) {
   if (!accessToken || typeof fetchImpl !== 'function') throw new Error('成长中心查询参数不完整');
   const requestOptions = {
     fetchImpl,
+    limiter: options.limiter,
     timeoutMs: Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : REQUEST_TIMEOUT_MS,
   };
-  const [taskData, travel, buddyInfo, buddyList, gacha, lottery] = await Promise.all([
+  // Six calls per account; the limiter's concurrency cap turns this Promise.all
+  // into a paced queue instead of a simultaneous burst at the upstream.
+  const required = [
     fetchJson(apiHost, accessToken, ['/v2/activity/growth/tasks', '/activity/growth/tasks'], requestOptions),
     fetchJson(apiHost, accessToken, ['/activity/growth/buddy/travel/status', '/v2/activity/growth/buddy/travel/status'], requestOptions),
+  ];
+  const optional = [
     fetchOptionalJson(apiHost, accessToken, ['/activity/growth/buddy/info'], requestOptions),
     fetchOptionalJson(apiHost, accessToken, ['/activity/growth/buddy/list'], requestOptions),
     fetchOptionalJson(apiHost, accessToken, ['/activity/growth/buddy/quota'], requestOptions),
     fetchOptionalJson(apiHost, accessToken, ['/activity/growth/lottery/chances'], requestOptions),
-  ]);
+  ];
+  let taskData, travel;
+  try {
+    [taskData, travel] = await Promise.all(required);
+  } catch (error) {
+    // Optional reads are already queued; let them settle so a 429 they observe
+    // is recorded, then surface the original failure (including rate limiting).
+    await Promise.allSettled(optional);
+    throw error;
+  }
+  const [buddyInfo, buddyList, gacha, lottery] = await Promise.all(optional);
   const buddyKnown = buddyInfo !== null || buddyList !== null;
   const buddyRows = buddyList && Array.isArray(buddyList.buddies) ? buddyList.buddies : [];
   const hasBuddy = !!(buddyInfo && buddyInfo.buddy) || buddyRows.length > 0;
@@ -345,6 +386,7 @@ async function fetchDailyProgress(accessToken, options = {}) {
 function createDailyProgressCache(load, options = {}) {
   const now = options.now || Date.now;
   const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : 60000;
+  const failTtlMs = Number.isFinite(options.failTtlMs) && options.failTtlMs > 0 ? options.failTtlMs : 30000;
   const entries = new Map();
   const pending = new Map();
   const get = (uid, detail = {}) => {
@@ -354,9 +396,26 @@ function createDailyProgressCache(load, options = {}) {
       if (detail.force === true) return pending.get(uid).then(() => get(uid, { force: true }), () => get(uid, { force: true }));
       return pending.get(uid);
     }
+    const startedAt = now();
     const request = Promise.resolve().then(() => load(uid)).then((value) => {
       entries.set(uid, { value, expiresAt: now() + ttlMs });
       if (entries.size > 500) entries.delete(entries.keys().next().value);
+      return value;
+    }).catch((error) => {
+      // A failed or rate-limited read must not be re-issued on every refresh;
+      // honour the daemon-wide cooldown when the upstream asked for one.
+      const cooldownUntil = error && error.rateLimited && error.retryAt ? Number(error.retryAt) : 0;
+      const expiresAt = cooldownUntil > 0 ? Math.max(now() + failTtlMs, cooldownUntil) : now() + failTtlMs;
+      const value = {
+        status: 'unavailable',
+        fetchedAt: startedAt,
+        error: String(error && error.message || '成长任务查询失败').slice(0, 160),
+        ...(error && error.rateLimited ? { rateLimited: true } : {}),
+        ...(error && error.expired ? { expired: true } : {}),
+        ...(error && error.retryAfterMs ? { retryAfterMs: error.retryAfterMs } : {}),
+        ...(cooldownUntil > 0 ? { retryAt: cooldownUntil } : {}),
+      };
+      entries.set(uid, { value, expiresAt });
       return value;
     }).finally(() => pending.delete(uid));
     pending.set(uid, request);
