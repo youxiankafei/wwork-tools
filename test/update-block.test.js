@@ -363,3 +363,200 @@ test('macOS 打包清单包含 update-block.js', () => {
   assert.ok(macList.includes(' update-block.js '), 'build-mac-dmg.sh 暂存清单缺少 update-block.js');
 });
 
+// ---- 059: 版本钉住（备份 / 还原 / 启动前应用）与 updater 缓存清理 ----
+
+const {
+  normalizePinnedVersion, pickLaunchBinary, ensurePinnedVersionBackup,
+  restorePinnedVersion, cleanupUpdaterCache, pinBackupDir, pinVersionDir,
+} = require('../scripts/update-block');
+
+function makeInstallRoot() {
+  const root = tempDir();
+  fs.mkdirSync(path.join(root, 'versions', '5.13.2'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'versions', '5.13.2', 'WorkBuddy-app.exe'), 'old');
+  return root;
+}
+
+test('pinnedVersion 只接受合法版本号，非法值归一化为空', () => {
+  assert.equal(normalizePinnedVersion('5.13.2'), '5.13.2');
+  assert.equal(normalizePinnedVersion(' 5.13.2 '), '5.13.2');
+  assert.equal(normalizePinnedVersion('v5.13.2'), '');
+  assert.equal(normalizePinnedVersion('../5.13.2'), '');
+  assert.equal(normalizePinnedVersion(''), '');
+  assert.equal(normalizePinnedVersion(null), '');
+});
+
+test('备份钉住版本到 versions/.workdaddy-pin-<ver>，重复调用不重拷', () => {
+  const root = makeInstallRoot();
+  try {
+    const first = ensurePinnedVersionBackup(root, '5.13.2');
+    assert.equal(first.ok, true);
+    assert.equal(first.backedUp, true);
+    assert.ok(fs.existsSync(path.join(pinBackupDir(root, '5.13.2'), 'WorkBuddy-app.exe')));
+    const second = ensurePinnedVersionBackup(root, '5.13.2');
+    assert.equal(second.backedUp, false, '已存在备份不得重复复制');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('版本目录不存在时备份安全失败', () => {
+  const root = tempDir();
+  try {
+    const result = ensurePinnedVersionBackup(root, '9.9.9');
+    assert.equal(result.ok, false);
+    assert.equal(result.error, 'version-missing');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('还原：目标被删后从备份复制回 versions/<pinned>', () => {
+  const root = makeInstallRoot();
+  try {
+    ensurePinnedVersionBackup(root, '5.13.2');
+    fs.rmSync(pinVersionDir(root, '5.13.2'), { recursive: true, force: true });
+    const result = restorePinnedVersion(root, '5.13.2');
+    assert.equal(result.ok, true);
+    assert.equal(result.restored, true);
+    assert.ok(fs.existsSync(path.join(pinVersionDir(root, '5.13.2'), 'WorkBuddy-app.exe')));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('还原：目标已存在时不动它，也不误报', () => {
+  const root = makeInstallRoot();
+  try {
+    ensurePinnedVersionBackup(root, '5.13.2');
+    const result = restorePinnedVersion(root, '5.13.2');
+    assert.equal(result.ok, true);
+    assert.equal(result.restored, false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('还原：备份缺失返回 pin-backup-missing，不抛错', () => {
+  const root = makeInstallRoot();
+  try {
+    fs.rmSync(pinVersionDir(root, '5.13.2'), { recursive: true, force: true });
+    const result = restorePinnedVersion(root, '5.13.2');
+    assert.equal(result.ok, false);
+    assert.equal(result.error, 'pin-backup-missing');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('pickLaunchBinary：钉住版本存在时选它，而不是最高版本', () => {
+  const root = tempDir();
+  try {
+    fs.mkdirSync(path.join(root, 'versions', '5.13.2'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'versions', '5.13.2', 'WorkBuddy-app.exe'), 'old');
+    fs.mkdirSync(path.join(root, 'versions', '5.14.1'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'versions', '5.14.1', 'WorkBuddy-app.exe'), 'new');
+    const fallback = path.join(root, 'versions', '5.14.1', 'WorkBuddy-app.exe');
+    const picked = pickLaunchBinary(fallback, root, '5.13.2');
+    assert.equal(picked, path.join(root, 'versions', '5.13.2', 'WorkBuddy-app.exe'));
+    assert.equal(pickLaunchBinary(fallback, root, ''), fallback);
+    assert.equal(pickLaunchBinary(fallback, root, '9.9.9'), fallback);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('cleanupUpdaterCache 只删 workbuddy-update* 条目，其余保留', () => {
+  const temp = tempDir();
+  try {
+    fs.mkdirSync(path.join(temp, 'workbuddy-update-x64-workbuddy'), { recursive: true });
+    fs.writeFileSync(path.join(temp, 'workbuddy-update-x64-workbuddy', 'a.exe'), 'x');
+    fs.writeFileSync(path.join(temp, 'workbuddy-update-x64-workbuddy.tmp'), 'x');
+    fs.writeFileSync(path.join(temp, 'other.txt'), 'keep');
+    const result = cleanupUpdaterCache(temp);
+    assert.equal(result.ok, true);
+    assert.equal(result.removed.length, 2);
+    assert.equal(fs.existsSync(path.join(temp, 'workbuddy-update-x64-workbuddy')), false);
+    assert.equal(fs.existsSync(path.join(temp, 'other.txt')), true);
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+});
+
+test('writePinnedVersion：保留 enabled，写入 pinnedVersion', () => {
+  const h = blockHarness();
+  try {
+    h.instance.writeConfig(true);
+    const result = h.instance.writePinnedVersion('5.13.2');
+    assert.equal(result.ok, true);
+    const config = h.instance.readConfig();
+    assert.equal(config.enabled, true);
+    assert.equal(config.pinnedVersion, '5.13.2');
+    const raw = JSON.parse(fs.readFileSync(h.instance.configPath(), 'utf8'));
+    assert.equal(raw.pinnedVersion, '5.13.2');
+  } finally { h.cleanup(); }
+});
+
+test('writeConfig 重写开关时保留已记录的 pinnedVersion', () => {
+  const h = blockHarness();
+  try {
+    h.instance.writePinnedVersion('5.13.2');
+    h.instance.writeConfig(false);
+    assert.equal(h.instance.readConfig().pinnedVersion, '5.13.2');
+    assert.equal(h.instance.readConfig().enabled, false);
+  } finally { h.cleanup(); }
+});
+
+test('applyUpdateBlockAtLaunch：开关关闭时 no-op，不碰任何文件', () => {
+  const root = makeInstallRoot();
+  const h = blockHarness();
+  try {
+    const instance = createUpdateBlock({
+      dataDir: h.dataDir, clientDataRoot: h.clientRoot, installRoot: root, log: () => {},
+    });
+    fs.rmSync(pinVersionDir(root, '5.13.2'), { recursive: true, force: true });
+    const result = instance.applyUpdateBlockAtLaunch();
+    assert.equal(result.skipped, true);
+    assert.equal(fs.existsSync(pinVersionDir(root, '5.13.2')), false, '开关关闭不得还原');
+  } finally { h.cleanup(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('applyUpdateBlockAtLaunch：开关开启时还原版本并清理缓存', () => {
+  const root = makeInstallRoot();
+  const h = blockHarness();
+  try {
+    const instance = createUpdateBlock({
+      dataDir: h.dataDir, clientDataRoot: h.clientRoot, installRoot: root, log: () => {},
+    });
+    instance.writeConfig(true);
+    instance.writePinnedVersion('5.13.2');
+    ensurePinnedVersionBackup(root, '5.13.2');
+    fs.rmSync(pinVersionDir(root, '5.13.2'), { recursive: true, force: true });
+    const tempDir2 = path.join(h.clientRoot, 'client-tmp', 'workbuddy-cn');
+    fs.mkdirSync(path.join(tempDir2, 'workbuddy-update-x64-workbuddy'), { recursive: true });
+    const result = instance.applyUpdateBlockAtLaunch();
+    assert.equal(result.skipped, false);
+    assert.equal(result.restored, true);
+    assert.ok(fs.existsSync(path.join(pinVersionDir(root, '5.13.2'), 'WorkBuddy-app.exe')));
+    assert.deepEqual(result.removed, ['workbuddy-update-x64-workbuddy']);
+  } finally { h.cleanup(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('status 暴露 pinnedVersion / pinBackupPresent / installRoot', () => {
+  const root = makeInstallRoot();
+  const h = blockHarness();
+  try {
+    const instance = createUpdateBlock({
+      dataDir: h.dataDir, clientDataRoot: h.clientRoot, installRoot: root, log: () => {},
+    });
+    instance.writeConfig(true);
+    instance.writePinnedVersion('5.13.2');
+    ensurePinnedVersionBackup(root, '5.13.2');
+    const status = instance.status();
+    assert.equal(status.pinnedVersion, '5.13.2');
+    assert.equal(status.pinBackupPresent, true);
+    assert.equal(status.installRoot, root);
+  } finally { h.cleanup(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('syncOnStartup：开启且无 pinnedVersion 时自动钉住并备份当前版本', () => {
+  const root = makeInstallRoot();
+  const h = blockHarness();
+  try {
+    const instance = createUpdateBlock({
+      dataDir: h.dataDir, clientDataRoot: h.clientRoot, installRoot: root, log: () => {},
+    });
+    instance.writeConfig(true);
+    const result = instance.syncOnStartup();
+    assert.equal(result.ok, true);
+    assert.equal(instance.readConfig().pinnedVersion, '5.13.2');
+    assert.ok(fs.existsSync(path.join(pinBackupDir(root, '5.13.2'), 'WorkBuddy-app.exe')));
+  } finally { h.cleanup(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+

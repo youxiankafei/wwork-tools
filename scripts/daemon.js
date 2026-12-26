@@ -193,7 +193,7 @@ const {
   telemetryEnvironmentOverride,
 } = require('./sentry-report.js');
 const { createUsageReporter } = require('./usage-report.js');
-const { getProfile, profileDataDir, listInstalledModelSources, sharedDataDir } = require('./profiles.js');
+const { getProfile, profileDataDir, listInstalledModelSources, sharedDataDir, resolveWorkBuddyVersionedRuntime } = require('./profiles.js');
 const plat = require('./platform.js');
 const { readWorkBuddyTarget } = require('./workbuddy-target.js');
 const { BINDING, createRendererApiBridge, rendererBridgeSource } = require('./renderer-api-bridge.js');
@@ -9673,10 +9673,18 @@ function readAutomationShareConfig() {
 // renderer 的 fetch 补丁拦不到主进程的 electron.net.fetch，CSS 只能隐藏入口，
 // 所以只有这个官方开关能阻止「版本被悄悄换掉」。实现见 scripts/update-block.js。
 let updateBlock = null;
+function updateBlockInstallRoot() {
+  try {
+    if (!PROFILE || PROFILE.kind !== 'workbuddy' || !PROFILE.appPath) return '';
+    const runtime = resolveWorkBuddyVersionedRuntime(PROFILE.appPath, process.platform);
+    return runtime && runtime.installRoot ? runtime.installRoot : '';
+  } catch (_) { return ''; }
+}
 function getUpdateBlock() {
   if (!updateBlock) updateBlock = createUpdateBlock({
     dataDir: DATA_DIR,
     clientDataRoot: PROFILE && PROFILE.dataRoot ? PROFILE.dataRoot : '',
+    installRoot: updateBlockInstallRoot(),
     log,
   });
   return updateBlock;

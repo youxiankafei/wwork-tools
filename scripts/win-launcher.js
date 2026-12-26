@@ -50,7 +50,8 @@ if (process.platform === 'win32') {
   }
 }
 const { captureMessage, captureException } = require('./sentry-report.js');
-const { getProfile, profileDataDir, isCodeBuddyBinary } = require('./profiles.js');
+const { getProfile, profileDataDir, isCodeBuddyBinary, resolveWorkBuddyVersionedRuntime } = require('./profiles.js');
+const { createUpdateBlock, pickLaunchBinary } = require('./update-block.js');
 const { isTargetForProfile } = require('./cdp-targets.js');
 const { replaceFileWithRetry } = require('./atomic-file-write.js');
 const { parseUiPortState, profileUiPortCandidates } = require('./ui-port.js');
@@ -1758,6 +1759,30 @@ function nativeStartupExitCode(error) {
   return error && [11, 12, 13, 14, 15].includes(error.exitCode) ? error.exitCode : 4;
 }
 
+// 屏蔽版本更新开启时：先还原被官方更新切走的版本目录、清掉 updater 缓存，再把启动目标
+// 锁定到钉住版本（而不是 versions/ 里最高的那个）。任何失败都不阻断启动，只记日志。
+function applyUpdateBlockBeforeLaunch(binary) {
+  try {
+    const runtime = resolveWorkBuddyVersionedRuntime(binary, process.platform);
+    if (!runtime || !runtime.installRoot) return binary;
+    const block = createUpdateBlock({
+      dataDir: DATA_DIR,
+      clientDataRoot: PROFILE && PROFILE.dataRoot ? PROFILE.dataRoot : '',
+      installRoot: runtime.installRoot,
+      log,
+    });
+    const applied = block.applyUpdateBlockAtLaunch();
+    if (applied.skipped) return binary;
+    const pinned = block.readConfig().pinnedVersion;
+    const picked = pickLaunchBinary(binary, runtime.installRoot, pinned);
+    if (picked !== binary) log('屏蔽版本更新：锁定启动钉住版本 ' + (pinned || ''));
+    return picked;
+  } catch (error) {
+    log('屏蔽版本更新：启动前处理失败，按默认路径启动: ' + (error && error.message ? error.message : error));
+    return binary;
+  }
+}
+
 async function nativeStartupMain() {
   try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
   log('原生启动入口: scripts=' + SCRIPTS_DIR + ' data=' + DATA_DIR + ' pid=' + process.pid);
@@ -1778,6 +1803,7 @@ async function nativeStartupMain() {
       };
       throw error;
     }
+    wb = applyUpdateBlockBeforeLaunch(wb);
   }
   await ensureDaemonNative(nodeBin);
 
@@ -1919,4 +1945,5 @@ module.exports = {
   cdpPortCandidates,
   reserveEphemeralCdpPort,
   httpGet,
+  applyUpdateBlockBeforeLaunch,
 };
