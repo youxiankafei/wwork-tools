@@ -58,6 +58,7 @@ const {
   filterVerifiedNodeProcesses,
   parseCimProcessResult,
   resolveWindowsExecutable,
+  sameWindowsInstallation,
   sameWindowsPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
@@ -908,9 +909,9 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 //          自动同步任务创建；浮球用量条居中且浮球离边距 22->36 防贴边。
 // 1.2.271（本 fork）：打开面板批量续 token 改严格串行 + 15-60s 随机间隔，接口立即返回并后台执行。
 // 1.2.272（本 fork）：账号签到改 07:00 后执行，逐账号随机等待 15-60s，失败后 30-90 分钟随机重试，每 5 分钟检查。
-// 1.2.273（本 fork）：派猫猫旅行逐账号随机等待 15-60s 后再请求旅行接口。
-const DAEMON_VERSION = '1.2.273';
-const DAEMON_BUILD_ID = 'release-1.2.273-20261220-travel-random';
+// 1.2.274（本 fork）：兼容 WorkBuddy 5.14.1 版本化主程序与开发环境变量 CDP 启动。
+const DAEMON_VERSION = '1.2.274';
+const DAEMON_BUILD_ID = 'release-1.2.274-20261226-workbuddy-5141';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -3570,15 +3571,13 @@ function resolveWorkBuddyBinary() {
     throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序；登录信息未修改');
   }
   if (envBin) {
-    if (runningBin && !sameWindowsPath(runningBin, envBin)) {
+    if (runningBin && !sameWindowsInstallation(runningBin, envBin)) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
     }
     return (wbBinaryCache = envBin);
   }
   if (configuredBin) {
-    const sameConfiguredInstall = runningBin && PROFILE_BINARY_NAMES.has(path.win32.basename(runningBin).toLowerCase()) &&
-      sameWindowsPath(path.win32.dirname(runningBin), path.win32.dirname(configuredBin));
-    if (runningBin && !sameConfiguredInstall) {
+    if (runningBin && !sameWindowsInstallation(runningBin, configuredBin)) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
     }
     return (wbBinaryCache = configuredBin);
@@ -3711,7 +3710,7 @@ function verifiedWindowsWorkBuddyProcesses(binary) {
   if (!binary) throw new Error('未找到 WorkBuddy 可执行文件，无法验证运行中的进程');
   const processes = queryWindowsWorkBuddyProcesses();
   const verified = filterVerifiedWindowsProcesses(
-    binary, processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+    binary, processes, fs.realpathSync.native, PROFILE_BINARY_NAMES
   );
   if (processes.length !== verified.length) {
     throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录；登录信息未修改');

@@ -33,6 +33,7 @@ const {
   filterVerifiedWindowsProcesses,
   parseCimProcessResult,
   resolveWindowsExecutable,
+  sameWindowsInstallation,
   sameWindowsPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
@@ -464,7 +465,7 @@ function workBuddyProcesses(binary = null) {
   const processes = getWorkBuddyProcesses().filter((process) => !isPrewarmProcess(process));
   if (!binary) return processes;
   const verified = filterVerifiedWindowsProcesses(
-    binary, processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+    binary, processes, fs.realpathSync.native, PROFILE_BINARY_NAMES
   );
   if (processes.length !== verified.length) {
     throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录，请先手动退出后重试');
@@ -626,7 +627,7 @@ function findWorkBuddy() {
     throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序');
   }
   if (envBin) {
-    if (runningBin && !sameWindowsPath(runningBin, envBin)) {
+    if (runningBin && !sameWindowsInstallation(runningBin, envBin)) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，请先手动退出后重试');
     }
     return (wbBinaryCache = envBin);
@@ -1399,6 +1400,9 @@ function findWorkBuddyNative() {
     const key = source + 'CandidateCount';
     if (Object.hasOwn(summary, key)) summary[key] += 1;
   };
+  if (PROFILE.configuredTarget) add(PROFILE.appPath, 'explicit');
+  add(process.env.WBSWITCH_WORKBUDDY_BIN, 'explicit');
+  if (!PROFILE.configuredTarget) add(PROFILE.appPath, 'explicit');
   try {
     const result = runNativeHelper(['--list-workbuddy', '--profile', PROFILE.id]);
     summary.nativeProcessQueryStatus = result.status;
@@ -1412,8 +1416,6 @@ function findWorkBuddyNative() {
   } catch (error) {
     summary.nativeProcessQueryError = String(error && error.code || 'query-failed').slice(0, 80);
   }
-  add(process.env.WBSWITCH_WORKBUDDY_BIN, 'explicit');
-  add(PROFILE.appPath, 'explicit');
   const local = process.env.LOCALAPPDATA || '';
   const programFiles = process.env.ProgramFiles || '';
   const programFilesX86 = process.env['ProgramFiles(x86)'] || '';
@@ -1470,7 +1472,8 @@ function findWorkBuddyNative() {
       if (!PROFILE_BINARY_NAMES.has(path.win32.basename(item.path).toLowerCase())) continue;
       if (PROFILE.kind === 'codebuddy' && !isCodeBuddyBinary(item.path,PROFILE.id)) continue;
       if (PROFILE.configuredTarget &&
-          !sameWindowsPath(path.win32.dirname(item.path), path.win32.dirname(PROFILE.appPath))) continue;
+          !(sameWindowsPath(path.win32.dirname(item.path), path.win32.dirname(PROFILE.appPath)) ||
+            sameWindowsInstallation(item.path, PROFILE.appPath))) continue;
       summary.validCandidateCount += 1;
       summary.selectedSource = item.source;
       summary.completed = true;

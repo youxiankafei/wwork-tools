@@ -2,20 +2,32 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { resolveWorkBuddyVersionedRuntime } = require('./profiles.js');
+
+function fileStamp(file) {
+  try {
+    const stat = fs.statSync(file);
+    return stat.isFile() ? [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino] : null;
+  } catch (_) { return null; }
+}
 
 // Only sample metadata of the selected installation; never read application or
 // account contents, search other installations, or infer updates from age alone.
-function readWorkBuddyInstallation(binary) {
+function readWorkBuddyInstallation(binary, platform = process.platform) {
+  const runtime = resolveWorkBuddyVersionedRuntime(binary, platform);
+  if (runtime) {
+    const root = path.dirname(runtime.appExe);
+    const files = [binary, runtime.appExe, path.join(root, 'resources', 'app.asar'),
+      path.join(root, 'resources', 'app', 'package.json'), path.join(root, 'chrome_elf.dll'),
+      path.join(root, 'icudtl.dat')];
+    const stamps = files.map(fileStamp);
+    return { signature: JSON.stringify(stamps), ready: !!(stamps[0] && stamps[1] && (stamps[2] || stamps[3])) };
+  }
   const root = path.dirname(binary);
   const files = [binary, path.join(root, 'resources', 'app.asar'),
     path.join(root, 'resources', 'app', 'package.json'), path.join(root, 'chrome_elf.dll'),
     path.join(root, 'icudtl.dat')];
-  const stamps = files.map(file => {
-    try {
-      const stat = fs.statSync(file);
-      return stat.isFile() ? [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino] : null;
-    } catch (_) { return null; }
-  });
+  const stamps = files.map(fileStamp);
   return { signature: JSON.stringify(stamps), ready: !!(stamps[0] && (stamps[1] || stamps[2])) };
 }
 

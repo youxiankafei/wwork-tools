@@ -2,8 +2,18 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
-const { PROFILES, getProfile, profileDataDir, listInstalledModelSources } = require('../scripts/profiles.js');
+const {
+  PROFILES,
+  applyWorkBuddyRuntimeCompat,
+  ensureWorkBuddyDevAuth,
+  getProfile,
+  listInstalledModelSources,
+  profileDataDir,
+  resolveWorkBuddyVersionedRuntime,
+} = require('../scripts/profiles.js');
 
 test('模型导入始终列出其他三个客户端，未安装的来源保留为不可用选项', (t) => {
   t.mock.method(require('node:fs'), 'existsSync', () => false);
@@ -51,4 +61,65 @@ test('默认 WorkBuddy 数据目录保持兼容，其他 profile 隔离到子目
   const aiDataDir = profileDataDir(ai);
   assert.equal(path.basename(cnDataDir), 'WorkDaddy');
   assert.equal(path.relative(cnDataDir, aiDataDir), path.join('profiles', 'workbuddy-ai'));
+});
+
+test('WorkBuddy 5.14.1 versioned runtime enables environment CDP and dev auth isolation', { skip: process.platform !== 'win32' }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-versioned-runtime-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stub = path.join(root, 'WorkBuddy.exe');
+  const app = path.join(root, 'versions', '5.14.1', 'WorkBuddy-app.exe');
+  fs.mkdirSync(path.dirname(app), { recursive: true });
+  fs.writeFileSync(stub, '');
+  fs.writeFileSync(app, '');
+  const dataRoot = path.join(root, '.workbuddy');
+  const authDir = path.join(dataRoot, 'auth');
+  const source = path.join(authDir, 'workbuddy-desktop.info');
+  fs.mkdirSync(authDir, { recursive: true });
+  fs.writeFileSync(source, '{"auth":{"accessToken":"fixture"}}');
+
+  assert.equal(resolveWorkBuddyVersionedRuntime(stub, 'win32').version, '5.14.1');
+  const profile = applyWorkBuddyRuntimeCompat({
+    ...PROFILES['workbuddy-cn'],
+    appPath: stub,
+    dataRoot,
+    authFile: source,
+    cdp: { mode: 'argument', port: 9222 },
+  }, { platform: 'win32' });
+  assert.deepEqual(profile.binaryNames, ['WorkBuddy-app.exe']);
+  assert.equal(profile.cdp.mode, 'environment');
+  assert.equal(profile.cdp.port, 9222);
+  assert.equal(profile.remoteDebugDevMode, true);
+  assert.equal(profile.authFileSource, source);
+  assert.equal(profile.authFile, path.join(authDir, 'workbuddy-desktop-dev.info'));
+  assert.equal(ensureWorkBuddyDevAuth(profile), true);
+  assert.equal(fs.readFileSync(profile.authFile, 'utf8'), '{"auth":{"accessToken":"fixture"}}');
+  assert.equal(fs.existsSync(profile.authFile + '.migrated'), true);
+  fs.writeFileSync(profile.authFile, '{"auth":{"accessToken":"updated"}}');
+  assert.equal(ensureWorkBuddyDevAuth(profile), false);
+  assert.equal(fs.readFileSync(profile.authFile, 'utf8'), '{"auth":{"accessToken":"updated"}}');
+});
+
+test('WorkBuddy versioned runtimes before 5.14.1 keep argument CDP mode', { skip: process.platform !== 'win32' }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-versioned-old-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stub = path.join(root, 'WorkBuddy.exe');
+  const oldApp = path.join(root, 'versions', '5.13.2', 'WorkBuddy-app.exe');
+  const newApp = path.join(root, 'versions', '5.14.1', 'WorkBuddy-app.exe');
+  for (const file of [stub, oldApp]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '');
+  }
+  const oldProfile = applyWorkBuddyRuntimeCompat({
+    ...PROFILES['workbuddy-cn'],
+    appPath: stub,
+    dataRoot: path.join(root, '.workbuddy'),
+    authFile: path.join(root, '.workbuddy', 'auth', 'workbuddy-desktop.info'),
+    cdp: { mode: 'argument', port: 9222 },
+  }, { platform: 'win32' });
+  assert.deepEqual(oldProfile.binaryNames, ['WorkBuddy-app.exe']);
+  assert.equal(oldProfile.cdp.mode, 'argument');
+  assert.ok(!oldProfile.remoteDebugDevMode);
+  fs.mkdirSync(path.dirname(newApp), { recursive: true });
+  fs.writeFileSync(newApp, '');
+  assert.equal(resolveWorkBuddyVersionedRuntime(stub, 'win32').version, '5.14.1');
 });

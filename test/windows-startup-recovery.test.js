@@ -105,6 +105,24 @@ test('native termination errors retain boundary exit codes; unrelated exceptions
   assert.match(source, /finally\(\(\) => process\.exit\(nativeStartupExitCode\(error\)\)\)/);
 });
 
+test('versioned WorkBuddy installation is sampled from the active versions directory', { skip: process.platform !== 'win32' }, (t) => {
+  const { readWorkBuddyInstallation } = require('../scripts/windows-startup-recovery');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-startup-versioned-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const binary = path.join(root, 'WorkBuddy.exe');
+  const app = path.join(root, 'versions', '5.14.1', 'WorkBuddy-app.exe');
+  fs.mkdirSync(path.join(root, 'versions', '5.14.1', 'resources'), { recursive: true });
+  fs.writeFileSync(binary, 'stub');
+  fs.writeFileSync(app, 'app');
+  fs.writeFileSync(path.join(root, 'versions', '5.14.1', 'resources', 'app.asar'), 'fixture');
+  const before = readWorkBuddyInstallation(binary);
+  assert.equal(before.ready, true);
+  fs.writeFileSync(path.join(root, 'versions', '5.14.1', 'resources', 'app.asar'), 'changed fixture');
+  assert.notEqual(readWorkBuddyInstallation(binary).signature, before.signature);
+  fs.unlinkSync(app);
+  assert.equal(readWorkBuddyInstallation(binary).ready, false);
+});
+
 test('installation sampling uses file metadata and waits for a continuous quiet period', async t => {
   const { readWorkBuddyInstallation, waitForStableWorkBuddyInstallation } = require('../scripts/windows-startup-recovery');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-startup-stability-'));

@@ -17,7 +17,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { getProfile, profileDataDir, sharedDataDir } = require('./profiles.js');
+const { getProfile, profileDataDir, sharedDataDir, ensureWorkBuddyDevAuth } = require('./profiles.js');
 const sessionShare = require('./session-share.js');
 
 const plat = require('./platform.js');
@@ -341,6 +341,7 @@ function isLegacyDataDir(dataDir) {
 //   macOS: ~/Library/Application Support/...   Windows: %LOCALAPPDATA%\...   Linux: ~/.local/share/...
 // 正常路径已由 profile 给出；此处的兜底仅在 profile 未提供 authFile 时使用。
 const ACTIVE_PROFILE = getProfile();
+ensureWorkBuddyDevAuth(ACTIVE_PROFILE);
 const AUTH_FILE = process.env.WBSWITCH_AUTH_FILE !== undefined
   ? process.env.WBSWITCH_AUTH_FILE
   : (ACTIVE_PROFILE.authFile === null ? null : (ACTIVE_PROFILE.authFile || path.join(

@@ -734,6 +734,37 @@ func queryProcessPath(pid uint32) string {
 	return syscall.UTF16ToString(buffer[:size])
 }
 
+func workBuddyVersionedImage(binary string) string {
+	selected := filepath.Base(strings.TrimSpace(binary))
+	if !strings.EqualFold(filepath.Ext(selected), ".exe") {
+		return ""
+	}
+	stem := strings.TrimSuffix(selected, filepath.Ext(selected))
+	if strings.HasSuffix(strings.ToLower(stem), "-app") {
+		return selected
+	}
+	return stem + "-app.exe"
+}
+
+func workBuddyInstallationRoot(binary string) string {
+	dir := filepath.Dir(binary)
+	if strings.EqualFold(filepath.Base(filepath.Dir(dir)), "versions") {
+		return filepath.Dir(filepath.Dir(dir))
+	}
+	return dir
+}
+
+func workBuddyVersionedPathMatches(recordPath, targetPath, versionedImage string) bool {
+	if versionedImage == "" || !strings.EqualFold(filepath.Base(recordPath), versionedImage) {
+		return false
+	}
+	dir := filepath.Dir(recordPath)
+	if !strings.EqualFold(filepath.Base(filepath.Dir(dir)), "versions") {
+		return false
+	}
+	return samePath(filepath.Dir(filepath.Dir(dir)), workBuddyInstallationRoot(targetPath))
+}
+
 func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget) ([]processRecord, error) {
 	records, err := enumerateProcesses()
 	if err != nil {
@@ -741,7 +772,27 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 	}
 	expectedNames := []string{workBuddyImage(profile)}
 	if len(target.ProcessNames) > 0 {
-		expectedNames = target.ProcessNames
+		expectedNames = append([]string(nil), target.ProcessNames...)
+	}
+	versionedImage := ""
+	if profile == profileCN || profile == profileAI {
+		if target.Binary != "" {
+			versionedImage = workBuddyVersionedImage(target.Binary)
+		} else {
+			versionedImage = workBuddyVersionedImage(workBuddyImage(profile))
+		}
+		if versionedImage != "" && !strings.EqualFold(versionedImage, workBuddyImage(profile)) {
+			found := false
+			for _, name := range expectedNames {
+				if strings.EqualFold(name, versionedImage) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				expectedNames = append(expectedNames, versionedImage)
+			}
+		}
 	}
 	matched := make([]processRecord, 0)
 	for _, record := range records {
@@ -753,8 +804,9 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 			}
 		}
 		pathMatches := target.Binary == "" || (record.Path != "" &&
-			samePath(filepath.Dir(record.Path), filepath.Dir(target.Binary)) &&
-			strings.EqualFold(filepath.Base(record.Path), record.Name))
+			strings.EqualFold(filepath.Base(record.Path), record.Name) &&
+			(samePath(filepath.Dir(record.Path), filepath.Dir(target.Binary)) ||
+				workBuddyVersionedPathMatches(record.Path, target.Binary, versionedImage)))
 		identityMatches := target.Binary != "" || codeBuddyBinaryMatches(profile, record.Path)
 		if nameMatches && pathMatches && identityMatches {
 			matched = append(matched, record)
@@ -930,15 +982,16 @@ func uniqueRunningWorkBuddyPath(profile string, matches []processRecord) (string
 		if strings.TrimSpace(match.Path) == "" {
 			return "", fmt.Errorf("PID %d WorkBuddy executable path is unavailable", match.PID)
 		}
+		root := workBuddyInstallationRoot(match.Path)
 		found := false
 		for _, existing := range paths {
-			if samePath(existing, match.Path) {
+			if samePath(existing, root) {
 				found = true
 				break
 			}
 		}
 		if !found {
-			paths = append(paths, match.Path)
+			paths = append(paths, root)
 		}
 	}
 	if len(paths) != 1 {
@@ -965,13 +1018,14 @@ func terminateWorkBuddyTarget(profile string, target workBuddyTarget) int {
 	if len(matches) == 0 {
 		return 0
 	}
-	expectedPath, err := uniqueRunningWorkBuddyPath(profile, matches)
+	installRoot, err := uniqueRunningWorkBuddyPath(profile, matches)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitIdentityMismatch
 	}
 	for _, match := range matches {
-		if !samePath(match.Path, expectedPath) {
+		expectedPath := match.Path
+		if strings.TrimSpace(expectedPath) == "" || !samePath(workBuddyInstallationRoot(expectedPath), installRoot) {
 			continue
 		}
 		if _, code, stopErr := terminateExactProcess(int(match.PID), expectedPath, "WorkBuddy"); stopErr != nil {

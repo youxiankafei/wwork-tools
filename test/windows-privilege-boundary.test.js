@@ -85,6 +85,29 @@ test('CodeBuddy CN 的带空格进程名（CodeBuddy CN.exe）必须在白名单
   );
 });
 
+test('versioned WorkBuddy-app.exe is accepted only under the selected installation root', () => {
+  const expected = 'D:\\Program Files\\workbuddy\\WorkBuddy.exe';
+  const names = new Set(['workbuddy.exe', 'workbuddy-app.exe']);
+  const rows = [
+    { ProcessId: 301, Name: 'WorkBuddy.exe', ExecutablePath: expected },
+    { ProcessId: 302, Name: 'WorkBuddy-app.exe', ExecutablePath: 'D:\\Program Files\\workbuddy\\versions\\5.14.1\\WorkBuddy-app.exe' },
+    { ProcessId: 303, Name: 'WorkBuddy-app.exe', ExecutablePath: 'D:\\Other\\workbuddy\\versions\\5.14.1\\WorkBuddy-app.exe' },
+    { ProcessId: 304, Name: 'WorkBuddy-app.exe', ExecutablePath: 'D:\\Program Files\\workbuddy\\other\\WorkBuddy-app.exe' },
+  ];
+  assert.deepEqual(
+    boundary.filterVerifiedWindowsProcesses(expected, rows, resolveWindows, names).map((row) => row.ProcessId),
+    [301, 302]
+  );
+  assert.equal(
+    boundary.selectRunningProfileBinary(names, rows.slice(0, 2), resolveWindows),
+    path.win32.normalize(expected)
+  );
+  assert.throws(
+    () => boundary.selectRunningProfileBinary(names, rows.slice(0, 3), resolveWindows),
+    /多个|multiple|directory|目录/i
+  );
+});
+
 test('enterprise process aliases are accepted only in the selected install directory', () => {
   const selected = 'C:\\Company\\WorkBuddy\\workbuddy-ent.exe';
   const names = new Set(['workbuddy-ent.exe', 'workbuddyent.exe']);

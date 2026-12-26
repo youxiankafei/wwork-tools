@@ -28,6 +28,29 @@ func TestStartupFailureMessagesPreserveFailureCategory(t *testing.T) {
 	}
 }
 
+func TestWorkBuddyVersionedProcessMatching(t *testing.T) {
+	root := `D:\Program Files\workbuddy`
+	target := filepath.Join(root, "WorkBuddy.exe")
+	versioned := filepath.Join(root, "versions", "5.14.1", "WorkBuddy-app.exe")
+	if image := workBuddyVersionedImage(target); !strings.EqualFold(image, "WorkBuddy-app.exe") {
+		t.Fatalf("versioned image %q", image)
+	}
+	if !workBuddyVersionedPathMatches(versioned, target, "WorkBuddy-app.exe") {
+		t.Fatal("versioned executable under selected installation must match")
+	}
+	if workBuddyVersionedPathMatches(filepath.Join(root, "other", "5.14.1", "WorkBuddy-app.exe"), target, "WorkBuddy-app.exe") {
+		t.Fatal("versioned executable outside versions directory must not match")
+	}
+	matches := []processRecord{{PID: 1, Path: target}, {PID: 2, Path: versioned}}
+	if matchedRoot, err := uniqueRunningWorkBuddyPath(profileCN, matches); err != nil || !samePath(matchedRoot, root) {
+		t.Fatalf("same installation root rejected: root=%q err=%v", matchedRoot, err)
+	}
+	other := []processRecord{{PID: 3, Path: target}, {PID: 4, Path: filepath.Join(`D:\Other`, "versions", "5.14.1", "WorkBuddy-app.exe")}}
+	if _, err := uniqueRunningWorkBuddyPath(profileCN, other); err == nil {
+		t.Fatal("distinct installation roots must be rejected")
+	}
+}
+
 func TestProcessNameDiffersRequiresPositiveMismatch(t *testing.T) {
 	for _, test := range []struct {
 		name string

@@ -131,13 +131,135 @@ const PROFILES = {
   },
 };
 
+function compareVersions(a, b) {
+  const left = String(a || '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  const right = String(b || '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  for (let index = 0; index < Math.max(left.length, right.length); index++) {
+    const diff = (left[index] || 0) - (right[index] || 0);
+    if (diff) return diff;
+  }
+  return 0;
+}
+
+// WorkBuddy 5.12+ 版本化目录：根目录 exe 是启动器 stub，真主程序在 versions\<ver>\<stem>-app.exe。
+function resolveWorkBuddyVersionedRuntime(binary, platform = process.platform) {
+  if (platform !== 'win32') return null;
+  const pathApi = path.win32;
+  const launcher = String(binary || '').trim();
+  if (!launcher) return null;
+  const dir = pathApi.dirname(launcher);
+  const base = pathApi.basename(launcher);
+  const parentName = pathApi.basename(pathApi.dirname(dir)).toLowerCase();
+  if (parentName === 'versions' && /-app\.exe$/i.test(base)) {
+    const version = pathApi.basename(dir);
+    if (!/^\d+(?:\.\d+){1,3}$/.test(version)) return null;
+    const installRoot = pathApi.dirname(pathApi.dirname(dir));
+    return {
+      version,
+      appExe: launcher,
+      installRoot,
+      launcher: pathApi.join(installRoot, base.replace(/-app\.exe$/i, '') + '.exe'),
+    };
+  }
+  const appName = `${base.replace(/\.exe$/i, '')}-app.exe`;
+  const versionsDir = pathApi.join(dir, 'versions');
+  let entries = [];
+  try {
+    entries = fs.readdirSync(versionsDir, { withFileTypes: true });
+  } catch (_) {
+    return null;
+  }
+  let best = null;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^\d+(?:\.\d+){1,3}$/.test(entry.name)) continue;
+    const appExe = pathApi.join(versionsDir, entry.name, appName);
+    try {
+      if (!fs.statSync(appExe).isFile()) continue;
+    } catch (_) {
+      continue;
+    }
+    if (!best || compareVersions(entry.name, best.version) > 0) {
+      best = { version: entry.name, appExe, installRoot: pathApi.normalize(dir), launcher };
+    }
+  }
+  return best;
+}
+
+function workBuddyDevAuthFile(profile) {
+  if (!profile || !profile.authFile) return profile && profile.authFile;
+  const dir = profile.dataRoot ? path.join(profile.dataRoot, 'auth') : path.dirname(profile.authFile);
+  const name = path.basename(profile.authFile);
+  const devName = /\.info$/i.test(name) ? name.replace(/(?:-dev)?\.info$/i, '-dev.info') : `${name}-dev`;
+  return path.join(dir, devName);
+}
+
+// NODE_ENV=development 时 WorkBuddy 读写 <dataRoot>/auth/<id>-dev.info；
+// 仅在全新隔离目标尚无任何状态时从现有登录文件复制一次，避免覆盖用户真实退出/切换结果。
+function ensureWorkBuddyDevAuth(profile) {
+  if (!profile || !profile.remoteDebugDevMode) return false;
+  const target = profile.authFile;
+  const source = profile.authFileSource;
+  if (!target || !source || path.resolve(target) === path.resolve(source)) return false;
+  if (fs.existsSync(target) || fs.existsSync(`${target}.migrated`) || fs.existsSync(`${target}.logged-out`)) return false;
+  if (!fs.existsSync(source) || fs.existsSync(`${source}.logged-out`)) return false;
+  try {
+    if (!fs.statSync(source).isFile()) return false;
+    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    const temporary = `${target}.wbs-tmp-${process.pid}-${Date.now()}`;
+    fs.copyFileSync(source, temporary);
+    try { fs.chmodSync(temporary, 0o600); } catch (_) {}
+    try {
+      fs.renameSync(temporary, target);
+    } catch (error) {
+      try { fs.unlinkSync(temporary); } catch (_) {}
+      if (error && ['EEXIST', 'EPERM'].includes(error.code) && fs.existsSync(target)) return false;
+      return false;
+    }
+    try {
+      fs.writeFileSync(`${target}.migrated`, JSON.stringify({
+        version: 1,
+        result: 'copied',
+        migratedAt: new Date().toISOString(),
+      }), { mode: 0o600 });
+    } catch (_) { /* 标记只防未来重复迁移，写失败不影响已有登录文件 */ }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function applyWorkBuddyRuntimeCompat(profile, options = {}) {
+  if (!profile || profile.kind !== 'workbuddy' || profile.customTarget) return profile;
+  const platform = options.platform || process.platform;
+  const runtime = resolveWorkBuddyVersionedRuntime(profile.appPath, platform);
+  if (!runtime) return profile;
+  const names = Array.from(new Set([
+    ...(profile.binaryNames || []),
+    path.win32.basename(runtime.appExe),
+  ]));
+  const compatible = { ...profile, binaryNames: names, versionedRuntime: runtime };
+  // 5.14.1 打包版会剥离 --remote-debugging-port，只认 NODE_ENV=development + WORKBUDDY_REMOTE_DEBUGGING_PORT。
+  if (compareVersions(runtime.version, '5.14.1') >= 0) {
+    compatible.cdp = { ...(profile.cdp || {}), mode: 'environment' };
+    compatible.remoteDebugDevMode = true;
+    compatible.authFileSource = profile.authFileSource || profile.authFile;
+    compatible.authFile = workBuddyDevAuthFile(profile);
+  }
+  return compatible;
+}
+
 function applyWorkBuddyTarget(profile, target) {
   if (!target || !target.configured || !target.binary) return profile;
   if (target.clientType === 'official') {
+    // target 只记录安装根 exe 名，profile 的版本化别名（WorkBuddy-app.exe）不能丢。
+    const names = Array.from(new Set([
+      ...(target.processNames || [path.basename(target.binary)]),
+      ...(profile.binaryNames || []),
+    ]));
     return {
       ...profile,
       appPath: target.binary,
-      binaryNames: target.processNames || [path.basename(target.binary)],
+      binaryNames: names,
       cdp: target.cdp || { mode: 'argument' },
       configuredTarget: true,
       customTarget: false,
@@ -173,7 +295,7 @@ function getProfile(id = process.env.WBSWITCH_PROFILE || 'workbuddy-cn', options
     const env = options.env || process.env;
     const dataDir = options.dataDir || env.WBSWITCH_DATA_DIR || profileDataDir(base);
     const target = readWorkBuddyTarget({ dataDir, profileId: key, env, platform });
-    return applyWorkBuddyTarget(base, target);
+    return applyWorkBuddyRuntimeCompat(applyWorkBuddyTarget(base, target), { platform, env });
   }
   throw new Error(`未知客户端 profile: ${id}`);
 }
@@ -209,4 +331,18 @@ function profileDataDir(profile, configured) {
   return path.join(sharedDataDir(), 'profiles', profile.id);
 }
 
-module.exports = { isCodeBuddyBinary, PROFILES, applyWorkBuddyTarget, getProfile, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir };
+module.exports = {
+  applyWorkBuddyRuntimeCompat,
+  applyWorkBuddyTarget,
+  compareVersions,
+  ensureWorkBuddyDevAuth,
+  getProfile,
+  isCodeBuddyBinary,
+  listInstalledModelSources,
+  listProfiles,
+  profileDataDir,
+  PROFILES,
+  resolveWorkBuddyVersionedRuntime,
+  sharedDataDir,
+  workBuddyDevAuthFile,
+};

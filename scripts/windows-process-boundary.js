@@ -6,7 +6,9 @@ const { spawnSync } = require('child_process');
 
 const ALLOWED_WORKBUDDY_PROCESS_NAMES = new Set([
   'workbuddy.exe',
+  'workbuddy-app.exe',
   'workbuddyai.exe',
+  'workbuddyai-app.exe',
   'codebuddy.exe',
   // CodeBuddy CN 的安装名带空格（CodeBuddy CN.exe）。漏掉它会让
   // filterVerifiedWindowsWorkBuddyProcesses 直接抛 "not a WorkBuddy-family binary"，
@@ -144,6 +146,23 @@ function sameWindowsPath(a, b) {
     path.win32.normalize(String(b)).replace(/[\\/]+$/, '').toLowerCase();
 }
 
+// WorkBuddy 5.12+ 把真主程序放在 <installRoot>\versions\<ver>\；安装归属按根目录判定，
+// 但仅折叠这一层固定布局，不把任意子目录都视为同一安装。
+function windowsInstallationRoot(directory) {
+  const normalized = path.win32.normalize(String(directory)).replace(/[\\/]+$/, '');
+  const parent = path.win32.dirname(normalized);
+  if (path.win32.basename(parent).toLowerCase() === 'versions') {
+    return path.win32.dirname(parent);
+  }
+  return normalized;
+}
+
+function sameWindowsInstallation(leftExecutable, rightExecutable) {
+  const leftRoot = windowsInstallationRoot(path.win32.dirname(path.win32.normalize(String(leftExecutable))));
+  const rightRoot = windowsInstallationRoot(path.win32.dirname(path.win32.normalize(String(rightExecutable))));
+  return sameWindowsPath(leftRoot, rightRoot);
+}
+
 function resolveWindowsCommandToken(value, realpath = fs.realpathSync.native) {
   if (typeof value !== 'string' || !value || value !== value.trim() || /[\r\n\0]/.test(value)) {
     throw new Error('Windows command token path contains leading, trailing, or control whitespace');
@@ -185,6 +204,7 @@ function assertSameProcessIdentity(original, current) {
 function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs.realpathSync.native, allowedProcessNames = null) {
   const expected = resolveWindowsExecutable(expectedBinary, realpath);
   const expectedDir = path.win32.dirname(expected);
+  const expectedInstallRoot = windowsInstallationRoot(expectedDir);
   const expectedName = path.win32.basename(expected).toLowerCase();
   const allowedNames = allowedProcessNames
     ? new Set(Array.from(allowedProcessNames, (name) => String(name).toLowerCase()))
@@ -209,7 +229,7 @@ function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs
     if (path.win32.basename(executable).toLowerCase() !== name) {
       throw new Error(`Executable name does not match CIM Name for PID ${process.ProcessId}`);
     }
-    if (!sameWindowsPath(path.win32.dirname(executable), expectedDir)) continue;
+    if (!sameWindowsPath(windowsInstallationRoot(path.win32.dirname(executable)), expectedInstallRoot)) continue;
     verified.push({ ...process, ExecutablePath: executable });
   }
   return verified;
@@ -222,7 +242,7 @@ function selectVerifiedProcessPids(expectedBinary, processes, realpath = fs.real
 
 function selectRunningProfileBinary(profileNames, processes, realpath = fs.realpathSync.native) {
   const names = profileNames instanceof Set ? profileNames : new Set(profileNames || []);
-  const binaries = new Map();
+  const installations = new Map();
   for (const item of Array.isArray(processes) ? processes : []) {
     const process = validateProcessRecord(item);
     const name = process.Name.toLowerCase();
@@ -235,10 +255,17 @@ function selectRunningProfileBinary(profileNames, processes, realpath = fs.realp
     if (path.win32.basename(executable).toLowerCase() !== name) {
       throw new Error(`Executable name does not match CIM Name for PID ${process.ProcessId}`);
     }
-    binaries.set(executable.toLowerCase(), executable);
+    const directory = path.win32.dirname(executable);
+    const rootKey = windowsInstallationRoot(directory).toLowerCase();
+    const versioned = path.win32.basename(path.win32.dirname(directory)).toLowerCase() === 'versions';
+    const previous = installations.get(rootKey);
+    // Prefer the installation-root launcher when both stub and versioned main process run.
+    if (!previous || (previous.versioned && !versioned)) {
+      installations.set(rootKey, { executable, versioned });
+    }
   }
-  if (binaries.size > 1) throw new Error('检测到当前 profile 在多个安装目录运行，无法安全选择目标');
-  return binaries.size ? Array.from(binaries.values())[0] : null;
+  if (installations.size > 1) throw new Error('检测到当前 profile 在多个安装目录运行，无法安全选择目标');
+  return installations.size ? Array.from(installations.values())[0].executable : null;
 }
 
 function selectUniqueDiscoveredBinary(profileNames, candidates, realpath = fs.realpathSync.native) {
@@ -408,7 +435,9 @@ module.exports = {
   filterVerifiedWindowsProcesses,
   parseCimProcessResult,
   resolveWindowsExecutable,
+  sameWindowsInstallation,
   sameWindowsPath,
+  windowsInstallationRoot,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
   selectUniqueDiscoveredBinary,

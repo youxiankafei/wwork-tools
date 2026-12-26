@@ -127,6 +127,30 @@ for (const [id, endpoint] of [
   });
 }
 
+test('WorkBuddy 5.14.1 dev-mode CDP sets NODE_ENV and migrates the auth file', t => {
+  const dir = fixture(t);
+  const dataRoot = path.join(dir, '.workbuddy');
+  const authDir = path.join(dataRoot, 'auth');
+  const source = path.join(authDir, 'workbuddy-desktop.info');
+  fs.mkdirSync(authDir, { recursive: true });
+  fs.writeFileSync(source, '{"auth":{"accessToken":"fixture"}}');
+  const profile = {
+    id: 'workbuddy-cn',
+    dataRoot,
+    remoteDebugDevMode: true,
+    authFileSource: source,
+    authFile: path.join(authDir, 'workbuddy-desktop-dev.info'),
+  };
+  const env = { node_env: 'production', KEEP: '1' };
+  const childEnv = getWorkBuddyLaunchEnv(profile, path.join(dir, 'data'), 'win32', env);
+  assert.equal(childEnv.NODE_ENV, 'development');
+  assert.equal(Object.keys(childEnv).some((key) => key !== 'NODE_ENV' && key.toLowerCase() === 'node_env'), false);
+  assert.equal(childEnv.KEEP, '1');
+  assert.equal(env.node_env, 'production', 'parent environment must stay unchanged');
+  assert.equal(fs.readFileSync(profile.authFile, 'utf8'), '{"auth":{"accessToken":"fixture"}}');
+  assert.equal(fs.existsSync(profile.authFile + '.migrated'), true);
+});
+
 test('#424 a correct feed must also exclude the wrong shared installer', async t => {
   const dir = fixture(t);
   const sharedCache = path.join(dir, 'workbuddy-update-x64');

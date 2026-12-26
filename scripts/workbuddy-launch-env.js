@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { ensureWorkBuddyDevAuth } = require('./profiles.js');
 
 // Update origins differ from the billing/API host (CN uses codebuddy.cn there).
 const UPDATE_ORIGINS = Object.freeze({
@@ -26,6 +27,9 @@ function getWorkBuddyLaunchEnv(profile, dataDir, platform = process.platform, en
   } catch (error) {
     throw new Error('无法创建 WorkBuddy 独立临时目录，请检查 WorkDaddy 数据目录的写入权限', { cause: error });
   }
+  if (profile.remoteDebugDevMode) {
+    ensureWorkBuddyDevAuth(profile);
+  }
   const overrides = {
     WORKBUDDY_UPDATE_URL: UPDATE_ORIGINS[profile.id],
     WORKBUDDY_CONFIG_DIR: profile.dataRoot,
@@ -33,6 +37,7 @@ function getWorkBuddyLaunchEnv(profile, dataDir, platform = process.platform, en
     WORKBUDDY_DATA_FOLDER_NAME: path.basename(profile.dataRoot),
     TEMP: tempDir,
     TMP: tempDir,
+    ...(profile.remoteDebugDevMode ? { NODE_ENV: 'development' } : {}),
   };
   // Windows keys are case-insensitive. Remove aliases before adding canonical
   // names; Node otherwise passes only the first case variant to the child.

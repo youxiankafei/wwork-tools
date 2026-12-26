@@ -45,8 +45,8 @@ test('切号中与身份过期的守卫仍在积分段刷新之前', () => {
 });
 
 test('daemon 行为变更后递增版本号与构建标识', () => {
-  assert.match(daemon, /const DAEMON_VERSION = '1\.2\.273';/);
-  assert.match(daemon, /const DAEMON_BUILD_ID = 'release-1\.2\.273-[^']*';/);
+  assert.match(daemon, /const DAEMON_VERSION = '1\.2\.274';/);
+  assert.match(daemon, /const DAEMON_BUILD_ID = 'release-1\.2\.274-[^']*';/);
 });
 
 test('前端 60s 轮询契约不变', () => {
