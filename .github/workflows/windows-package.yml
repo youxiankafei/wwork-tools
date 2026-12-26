@@ -55,6 +55,11 @@ jobs:
           set -o pipefail
           log="$RUNNER_TEMP/windows-tests.log"
           if ! node test/run-tests.js 2>&1 | tee "$log"; then
+            fails="$(grep -n -A 6 '^not ok' "$log" || true)"
+            if [ -n "$fails" ]; then
+              msg="$(printf '%s\n' "$fails" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              echo "::error title=Windows tests failed (not ok lines)::$msg"
+            fi
             msg="$(tail -n 60 "$log" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
             echo "::error title=Windows tests failed::$msg"
             exit 1
