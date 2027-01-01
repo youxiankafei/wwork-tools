@@ -563,7 +563,8 @@ tiffutil -cathidpicheck "$BACKGROUND_1X" "$BACKGROUND_2X" -out "$RENDERED_BACKGR
 
 # 先创建可写镜像，让 Finder 把窗口尺寸、图标位置和背景写进卷根目录的
 # .DS_Store；布局完成后再转成只读压缩镜像。
-hdiutil create -volname "$PACKAGE_APP_NAME" -srcfolder "$STAGE" -ov -format UDRW "$RW_DMG" >/dev/null
+# 指定 HFS+：新 macOS 默认 APFS 时 convert 常报 Resource temporarily unavailable（错误 35）。
+hdiutil create -volname "$PACKAGE_APP_NAME" -srcfolder "$STAGE" -ov -format UDRW -fs HFS+ "$RW_DMG" >/dev/null
 hdiutil attach -readwrite -noverify -noautoopen -plist "$RW_DMG" > "$ATTACH_PLIST"
 read -r DMG_DEVICE MOUNT_DIR < <(python3 - "$ATTACH_PLIST" <<'PY'
 import plistlib
@@ -693,7 +694,16 @@ if [ "$DETACHED" != "1" ]; then
 fi
 DMG_DEVICE=""
 rm -f "$OUT"
-hdiutil convert "$RW_DMG" -ov -format UDZO -imagekey zlib-level=9 -o "$OUT" >/dev/null
+for attempt in 1 2 3; do
+  if hdiutil convert "$RW_DMG" -ov -format UDZO -imagekey zlib-level=9 -o "$OUT" >/dev/null; then
+    break
+  fi
+  if [ "$attempt" = "3" ]; then
+    echo "错误：hdiutil convert 三次均失败" >&2
+    exit 4
+  fi
+  sleep 3
+done
 
 echo "==> 完成: $(ls -lh "$OUT" | awk '{print $5}')"
 echo "    校验: hdiutil attach -nobrowse -readonly '$OUT' 后检查"
