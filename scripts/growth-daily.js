@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { formatFetchFailure } = require('./fetch-diagnostics.js');
 const { defaultLimiter } = require('./growth-upstream.js');
 
 const REQUEST_TIMEOUT_MS = 12000;
@@ -133,6 +134,23 @@ function parseError(text, label) {
   return payload;
 }
 
+function tryParseJson(text) {
+  try { return JSON.parse(text); } catch (_) { return null; }
+}
+
+// 先判 response.ok 再解析：非 2xx 常是网关或登录页 HTML，不能报成「无法解析的数据」。
+async function readGrowthPayload(response, label) {
+  const text = await response.text();
+  if (!response.ok) {
+    const payload = tryParseJson(text);
+    const message = payload && (payload.msg || payload.message || payload.error);
+    const error = new Error(`${label}接口 HTTP ${response.status}${message ? `: ${message}` : ''}`);
+    error.status = response.status;
+    throw error;
+  }
+  return parseError(text, label);
+}
+
 /** Shared GET helper: limiter, Retry-After, and path fallback all in one place. */
 async function fetchJson(apiHost, accessToken, paths, options) {
   let lastError;
@@ -149,12 +167,7 @@ async function fetchJson(apiHost, accessToken, paths, options) {
         headers: requestHeaders(apiHost, accessToken),
       }, {
         consume: async (response) => {
-          const payload = parseError(await response.text(), '成长中心');
-          if (!response.ok) {
-            const error = new Error(`成长中心接口 HTTP ${response.status}`);
-            error.status = response.status;
-            throw error;
-          }
+          const payload = await readGrowthPayload(response, '成长中心');
           if (payload && payload.code !== 0 && payload.code !== undefined && payload.code !== null) throw new Error(payload.msg || `成长中心接口 code=${payload.code}`);
           return payload && payload.data && typeof payload.data === 'object' ? payload.data : {};
         },
@@ -192,8 +205,7 @@ async function postGrowthJson(accessToken, endpoint, body, label, options = {}) 
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     }, {
       consume: async (response) => {
-        const payload = parseError(await response.text(), label);
-        if (!response.ok) throw new Error(payload.msg || `${label}接口 HTTP ${response.status}`);
+        const payload = await readGrowthPayload(response, label);
         if (payload.code !== 0) throw new Error(payload.msg || `${label}接口 code=${payload.code}`);
         return payload.data && typeof payload.data === 'object' ? payload.data : {};
       },
@@ -259,8 +271,7 @@ async function acceptGrowthTasks(accessToken, taskCodes, options = {}) {
       body: JSON.stringify({ task_codes: codes }),
     }, {
       consume: async (response) => {
-        const payload = parseError(await response.text(), '成长任务接取');
-        if (!response.ok) throw new Error(payload.msg || `成长任务接取接口 HTTP ${response.status}`);
+        const payload = await readGrowthPayload(response, '成长任务接取');
         if (payload.code !== 0) throw new Error(payload.msg || `成长任务接取接口 code=${payload.code}`);
         return payload.data && typeof payload.data === 'object' ? payload.data : {};
       },
@@ -289,8 +300,7 @@ async function claimBuddyTravelReward(accessToken, options = {}) {
       body: JSON.stringify({}),
     }, {
       consume: async (response) => {
-        const payload = parseError(await response.text(), 'Buddy 旅行领奖');
-        if (!response.ok) throw new Error(payload.msg || `Buddy 旅行领奖接口 HTTP ${response.status}`);
+        const payload = await readGrowthPayload(response, 'Buddy 旅行领奖');
         if (payload.code !== 0) throw new Error(payload.msg || `Buddy 旅行领奖接口 code=${payload.code}`);
         return payload.data && typeof payload.data === 'object' ? payload.data : {};
       },
@@ -406,10 +416,13 @@ function createDailyProgressCache(load, options = {}) {
       // honour the daemon-wide cooldown when the upstream asked for one.
       const cooldownUntil = error && error.rateLimited && error.retryAt ? Number(error.retryAt) : 0;
       const expiresAt = cooldownUntil > 0 ? Math.max(now() + failTtlMs, cooldownUntil) : now() + failTtlMs;
+      const errorMessage = String(error && error.message || '成长任务查询失败');
+      const errorDetail = formatFetchFailure(error);
       const value = {
         status: 'unavailable',
         fetchedAt: startedAt,
-        error: String(error && error.message || '成长任务查询失败').slice(0, 160),
+        error: errorMessage.slice(0, 160),
+        ...(errorDetail !== errorMessage ? { errorDetail: errorDetail.slice(0, 240) } : {}),
         ...(error && error.rateLimited ? { rateLimited: true } : {}),
         ...(error && error.expired ? { expired: true } : {}),
         ...(error && error.retryAfterMs ? { retryAfterMs: error.retryAfterMs } : {}),

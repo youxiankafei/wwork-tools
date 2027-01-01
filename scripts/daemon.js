@@ -27,6 +27,8 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { annotateFetchError, formatFetchFailure } = require('./fetch-diagnostics.js');
+const { configure: configureStartupGate, runGated } = require('./startup-gate.js');
 const { accountIdentity, createSessionAccountResolver } = require('./account-identity');
 const { sanitizeSessionCopyError } = require('./session-copy-error');
 const net = require('net');
@@ -912,8 +914,9 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.271（本 fork）：打开面板批量续 token 改严格串行 + 15-60s 随机间隔，接口立即返回并后台执行。
 // 1.2.272（本 fork）：账号签到改 07:00 后执行，逐账号随机等待 15-60s，失败后 30-90 分钟随机重试，每 5 分钟检查。
 // 1.2.274（本 fork）：兼容 WorkBuddy 5.14.1 版本化主程序与开发环境变量 CDP 启动。
-const DAEMON_VERSION = '1.2.274';
-const DAEMON_BUILD_ID = 'release-1.2.274-20261226-workbuddy-5141';
+// 1.2.275（本 fork）：fetch 失败日志补 cause/code/attempt/耗时；非 2xx 先判 ok；启动阶段网络探活门禁与并发上限 3。
+const DAEMON_VERSION = '1.2.275';
+const DAEMON_BUILD_ID = 'release-1.2.275-20270101-workbuddy-5142';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -2122,6 +2125,9 @@ function log(...args) {
     /* 忽略日志错误 */
   }
 }
+
+// 启动门禁：外部请求等网络探活就绪（最多 15 秒）再发，启动窗口内全局并发 3。
+configureStartupGate({ probeUrl: `${PROFILE.apiHost || 'https://www.workbuddy.cn'}/` });
 
 function isLockPermissionError(error) {
   return !!error && ['EACCES', 'EPERM', 'EROFS'].includes(error.code);
@@ -5001,7 +5007,7 @@ async function performAccountTokenRefresh(uid, options) {
   }
   const result = await refreshAuthToken(auth, { apiHost: PROFILE.apiHost, fetchImpl: globalThis.fetch, now });
   if (!result.ok) {
-    log(`[token-refresh] 账号 ${uid} 刷新失败: ${redactDiagnosticText(result.error, 300)}`);
+    log(`[token-refresh] 账号 ${uid} 刷新失败: ${redactDiagnosticText(result.errorDetail || result.error, 300)}`);
     return { root, refreshed: false, error: result.error };
   }
   const nextRoot = Object.assign({}, root, { auth: result.auth });
@@ -5052,7 +5058,7 @@ async function refreshAllAccountTokensOnPanelOpen() {
   Promise.resolve()
     .then(() => runPanelTokenRefreshBatch(accounts, accounts.length))
     .catch((error) => {
-      log('[token-refresh] 面板批量续期异常: ' + redactDiagnosticText(error && error.message || error, 300));
+      log('[token-refresh] 面板批量续期异常: ' + redactDiagnosticText(formatFetchFailure(error), 300));
     })
     .finally(() => {
       batch.running = false;
@@ -5069,12 +5075,14 @@ async function dailyCheckin(accessToken, account = {}) {
   const endpoints = checkinEndpointsForToken(accessToken, PROFILE);
   let lastErr = null;
   let first401 = null;
-  for (const url of endpoints) {
+  for (let endpointIndex = 0; endpointIndex < endpoints.length; endpointIndex++) {
+    const url = endpoints[endpointIndex];
     const origin = new URL(url).origin;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), CHECKIN_REQUEST_TIMEOUT_MS);
+    const startedAt = Date.now();
     try {
-      const r = await fetch(url, {
+      const r = await runGated(() => fetch(url, {
         method: 'POST',
         headers: {
           accept: 'application/json, text/plain, */*',
@@ -5089,7 +5097,7 @@ async function dailyCheckin(accessToken, account = {}) {
         },
         body: '{}',
         signal: controller.signal,
-      });
+      }));
       const text = await r.text();
       let o = {};
       try { o = JSON.parse(text); } catch (_) {}
@@ -5103,7 +5111,8 @@ async function dailyCheckin(accessToken, account = {}) {
       if ((r.status >= 400 && r.status < 500 && r.status !== 404) || (r.ok && r.status !== 404)) return result;
       lastErr = result.message;
     } catch (e) {
-      lastErr = e.name === 'AbortError' ? '请求超时（' + (CHECKIN_REQUEST_TIMEOUT_MS / 1000) + ' 秒）' : e.message;
+      annotateFetchError(e, { attempt: endpointIndex + 1, attempts: endpoints.length, durationMs: Date.now() - startedAt });
+      lastErr = e.name === 'AbortError' ? '请求超时（' + (CHECKIN_REQUEST_TIMEOUT_MS / 1000) + ' 秒）' : formatFetchFailure(e);
     } finally {
       clearTimeout(timeout);
     }
@@ -11951,7 +11960,7 @@ async function sendStashToComposer(record) {
 async function fetchResource(accessToken, body, source) {
   // 积分查询与签到同源：按 profile 归属域名请求（国际版为 www.workbuddy.ai）
   const apiHost = PROFILE.apiHost || 'https://www.workbuddy.cn';
-  const r = await fetch(`${apiHost}/v2/billing/meter/get-user-resource`, {
+  const r = await runGated(() => fetch(`${apiHost}/v2/billing/meter/get-user-resource`, {
     method: 'POST',
     headers: {
       accept: 'application/json, text/plain, */*',
@@ -11964,7 +11973,7 @@ async function fetchResource(accessToken, body, source) {
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(12000),
-  });
+  }));
   const text = await r.text();
   // 401 = token 已失效：认证网关常直接返回 HTML 登录页。必须先于 JSON 解析归类，
   // 否则会显示成「解析积分响应失败」；前端据此展示「登录身份过期」，不伪造积分。
@@ -12033,14 +12042,16 @@ async function fetchEnterpriseResource(accessToken, enterpriseId, domain) {
   if (domain) headers['x-domain'] = domain;
   let r;
   try {
-    r = await fetch(`${apiHost}/v2/billing/meter/get-enterprise-user-usage`, {
+    r = await runGated(() => fetch(`${apiHost}/v2/billing/meter/get-enterprise-user-usage`, {
       method: 'POST',
       headers,
       body: JSON.stringify({}),
       signal: AbortSignal.timeout(12000),
-    });
+    }));
   } catch (e) {
-    throw new Error(`企业积分接口请求失败: ${e.message}`);
+    const error = new Error(`企业积分接口请求失败: ${e && e.message || e}`);
+    error.cause = e;
+    throw error;
   }
   const text = await r.text();
   if (r.status === 401) {
@@ -12066,14 +12077,16 @@ async function fetchEnterpriseResource(accessToken, enterpriseId, domain) {
 async function robustFetchEnterpriseResource(accessToken, enterpriseId, domain) {
   let lastErr = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
+    const startedAt = Date.now();
     try {
       return await fetchEnterpriseResource(accessToken, enterpriseId, domain);
     } catch (e) {
       lastErr = e;
+      annotateFetchError(e, { attempt, attempts: 3, durationMs: Date.now() - startedAt });
       // 401 = 凭证已失效，重试只会再拿 HTML 401，直接终止并向上带 expired 标记
       if (e && e.expired) throw e;
       if (attempt < 3) {
-        log(`[credits] 企业 ${String(enterpriseId).slice(0, 8)} 失败(第 ${attempt} 次): ${e.message}`);
+        log(`[credits] 企业 ${String(enterpriseId).slice(0, 8)} 失败(第 ${attempt} 次): ${formatFetchFailure(e)}`);
         await retryDelay(300 * attempt);
       }
     }
@@ -12088,8 +12101,9 @@ async function robustFetchEnterpriseResource(accessToken, enterpriseId, domain) 
  */
 async function resolveEnterpriseId(uid, accessToken) {
   const apiHost = PROFILE.apiHost || 'https://www.workbuddy.cn';
+  const startedAt = Date.now();
   try {
-    const r = await fetch(`${apiHost}/console/accounts`, {
+    const r = await runGated(() => fetch(`${apiHost}/console/accounts`, {
       method: 'GET',
       headers: {
         accept: 'application/json',
@@ -12098,14 +12112,15 @@ async function resolveEnterpriseId(uid, accessToken) {
         'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36',
       },
       signal: AbortSignal.timeout(8000),
-    });
+    }));
     const o = await r.json();
     const list = o && o.data && Array.isArray(o.data.accounts) ? o.data.accounts : [];
     const enterpriseId = list[0] && list[0].enterpriseId ? String(list[0].enterpriseId).trim() : '';
     if (enterpriseId) log(`[credits] 从 /console/accounts 补到企业 ID ${enterpriseId.slice(0, 8)}…`);
     return enterpriseId;
   } catch (e) {
-    log(`[credits] 补拉企业 ID 失败: ${e.message}`);
+    annotateFetchError(e, { attempt: 1, attempts: 1, durationMs: Date.now() - startedAt });
+    log(`[credits] 补拉企业 ID 失败: ${formatFetchFailure(e)}`);
     return '';
   }
 }
@@ -12121,6 +12136,7 @@ const retryDelay = (ms) => new Promise((r) => setTimeout(r, ms));
 async function robustFetchResource(accessToken, body, label) {
   let lastErr = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
+    const startedAt = Date.now();
     try {
       const r = await fetchResource(accessToken, body, label);
       // 偶发返回空 Accounts（count=0）也会把该组余额算成 0，同样再多试一次（bound 在 3 次内）
@@ -12132,10 +12148,11 @@ async function robustFetchResource(accessToken, body, label) {
       return r;
     } catch (e) {
       lastErr = e;
+      annotateFetchError(e, { attempt, attempts: 3, durationMs: Date.now() - startedAt });
       // 401 = token 已失效：不重试，直接向上带 expired 标记
       if (e && e.expired) throw e;
       if (attempt < 3) {
-        log(`[credits] ${label} 失败(第 ${attempt} 次): ${e.message}，重试`);
+        log(`[credits] ${label} 失败(第 ${attempt} 次): ${formatFetchFailure(e)}，重试`);
         await retryDelay(300 * attempt);
       }
     }
@@ -13623,7 +13640,7 @@ function handleApi(req, res) {
           ? syncCurrentCreditUsage(uid, tk)
             .then((value) => ({ synced: true, value }))
             .catch((error) => {
-              log('[credits-usage] 当前账号增量同步失败: ' + error.message);
+              log('[credits-usage] 当前账号增量同步失败: ' + formatFetchFailure(error));
               return { synced: false };
             })
           : Promise.resolve({ synced: false });
@@ -13648,7 +13665,7 @@ function handleApi(req, res) {
         log(`[credits] uid=${uid} total=${r.credits} segments=${(r.segments || []).length} todayUsage=${usage.synced ? (usage.value && usage.value.used) : 'unsynced'}`);
         return json(res, 200, payload);
       } catch (e) {
-        log(`[credits] 查询 ${uid} 积分失败: ${e.message}`);
+        log(`[credits] 查询 ${uid} 积分失败: ${formatFetchFailure(e)}`);
         // token 被服务端拒绝（gateway HTML 401）：返回结构化 401，前端展示「登录身份过期」，不伪造积分
         if (e && e.expired) return json(res, 401, { ok: false, expired: true, error: '登录身份过期' });
         return json(res, 500, { ok: false, error: e.message });
@@ -13688,7 +13705,7 @@ function handleApi(req, res) {
           generatedAt: Date.now(),
         });
       } catch (e) {
-        log(`[credit-rotation] 查询 ${uid} 失败: ${e.message}`);
+        log(`[credit-rotation] 查询 ${uid} 失败: ${formatFetchFailure(e)}`);
         if (e && e.expired) return json(res, 401, { ok: false, expired: true, error: '登录身份过期' });
         return json(res, 500, { ok: false, error: e.message });
       }
@@ -13793,7 +13810,7 @@ function handleApi(req, res) {
             results[index] = { uid, ...progress, streak };
           }
           catch (error) {
-            log(`[growth-daily] 查询 ${uid} 失败: ${String(error && error.message || error).slice(0, 160)}`);
+            log(`[growth-daily] 查询 ${uid} 失败: ${formatFetchFailure(error).slice(0, 240)}`);
             results[index] = { uid, status: 'unavailable', fetchedAt: Date.now() };
           }
         }
@@ -13861,7 +13878,7 @@ function handleApi(req, res) {
           log(`[growth] 账号 ${uid} 连续登录 ${tier} 奖励此前已领取`);
           return json(res, 200, { ok: true, uid, tier, alreadyClaimed: true, streak });
         }
-        log(`[growth] 账号 ${uid} 领取连续登录 ${tier} 奖励失败: ${redactDiagnosticText(error && error.message || error, 160)}`);
+        log(`[growth] 账号 ${uid} 领取连续登录 ${tier} 奖励失败: ${redactDiagnosticText(formatFetchFailure(error), 220)}`);
         if (error && error.expired) return json(res, 401, { ok: false, expired: true, error: '登录身份过期' });
         if (error && error.rateLimited) {
           return json(res, 429, { ok: false, uid, tier, rateLimited: true, retryAfterMs: error.retryAfterMs, retryAt: error.retryAt, error: '上游限流，请稍后再试' });
@@ -13884,11 +13901,11 @@ function handleApi(req, res) {
         if (today && today.ok === true) {
           return json(res, 200, { ok: true, uid, ...today });
         }
-        log(`[growth] 查询 ${uid} 今日活跃失败: ${today && today.error || '未知错误'}`);
+        log(`[growth] 查询 ${uid} 今日活跃失败: ${today && (today.errorDetail || today.error) || '未知错误'}`);
         if (today && today.expired) return json(res, 401, { ok: false, expired: true, error: '登录身份过期' });
         return json(res, 200, { ok: false, uid, ...(today || { status: 'unavailable' }) });
       } catch (e) {
-        log(`[growth] 查询 ${uid} 今日活跃失败: ${e.message}`);
+        log(`[growth] 查询 ${uid} 今日活跃失败: ${formatFetchFailure(e)}`);
         return json(res, 500, { ok: false, error: e.message });
       }
     });
@@ -13922,7 +13939,7 @@ function handleApi(req, res) {
         log(`[growth] 账号 ${uid} 已通过独立会话发起活跃探测（active=${after.is_active}）`);
         return json(res, 200, { ok: true, uid, activated: after.is_active, alreadyActive: false, conversationId: created.conversationId, ...after });
       } catch (e) {
-        log(`[growth] 账号 ${uid} 独立会话活跃失败: ${e.message}`);
+        log(`[growth] 账号 ${uid} 独立会话活跃失败: ${formatFetchFailure(e)}`);
         return json(res, 500, { ok: false, error: e.message });
       }
     });
@@ -16267,11 +16284,11 @@ const creditUsageSyncTimer = setInterval(() => {
     return;
   }
   if (!token) { log('[credits-usage] 定时同步跳过：当前账号没有可用 accessToken uid=' + uid); return; }
-  syncCurrentCreditUsage(uid, token).catch((error) => log('[credits-usage] 定时同步失败: ' + error.message));
+  syncCurrentCreditUsage(uid, token).catch((error) => log('[credits-usage] 定时同步失败: ' + formatFetchFailure(error)));
   // 绿色「即将过期」来自 creditSegments，面板关闭时只有这里刷新其缓存
   fetchCredits(token, account || {}).then((result) => {
     if (result && Array.isArray(result.segments) && !result.meterError && !result.packageError) accountCreditCache.set(uid, result);
-  }).catch((error) => log('[credits] 定时刷新积分段失败: ' + error.message));
+  }).catch((error) => log('[credits] 定时刷新积分段失败: ' + formatFetchFailure(error)));
 }, 60000);
 creditUsageSyncTimer.unref && creditUsageSyncTimer.unref();
 log('WorkBuddy 多账号切换器启动 (CDP 模式)');

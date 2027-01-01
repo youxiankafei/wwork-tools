@@ -126,6 +126,20 @@ test('formats official request timestamps in local time', () => {
   assert.equal(formatLocalDateTime(new Date(2026, 7, 28, 9, 5, 6)), '2026-08-28 09:05:06');
 });
 
+test('官方用量接口非 2xx 且响应为 HTML 时按状态码报错', async () => {
+  await assert.rejects(
+    fetchUsageSinceAnchor({
+      accessToken: 'secret-token',
+      apiHost: 'https://www.codebuddy.cn',
+      startTime: new Date(2026, 7, 28, 0, 0, 0),
+      endTime: new Date(2026, 7, 28, 1, 0, 0),
+      anchorRequestId: '',
+      fetchImpl: async () => ({ ok: false, status: 401, text: async () => '<html>login</html>' }),
+    }),
+    /官方用量接口 HTTP 401/
+  );
+});
+
 test('daemon syncs official usage only for the current account and reads cached usage for all accounts', () => {
   const daemon = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'daemon.js'), 'utf8');
   assert.match(daemon, /listDailyUsage/);

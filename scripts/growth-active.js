@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { formatFetchFailure } = require('./fetch-diagnostics.js');
 const { defaultLimiter, upstreamError } = require('./growth-upstream.js');
 
 const GROWTH_ACTIVE_TIMEOUT_MS = 12000;
@@ -45,13 +46,22 @@ function parseJsonText(text, label) {
   return payload;
 }
 
-async function readJsonResponse(response, label) {
+function tryParseJson(text) {
+  try { return JSON.parse(text); } catch (_) { return null; }
+}
+
+// 先判 response.ok 再解析：401/403 常返回 HTML 登录页，解析失败不能盖掉状态码。
+async function readJsonPayload(response, label) {
   const text = await response.text();
+  if (!response.ok) throw new Error(httpErrorLabel(response.status, tryParseJson(text), label));
   const payload = parseJsonText(text, label);
-  if (!response.ok) throw new Error(httpErrorLabel(response.status, payload, label));
   const error = payloadError(payload, label);
   if (error) throw error;
-  return responseData(payload);
+  return payload;
+}
+
+async function readJsonResponse(response, label) {
+  return responseData(await readJsonPayload(response, label));
 }
 
 function requestHeaders(apiHost, accessToken, extra = {}) {
@@ -155,13 +165,7 @@ async function activateGrowthAccount(accessToken, options = {}) {
   const requestJson = async (url, init = {}) => {
     try {
       return await limiter.fetchThrough(fetchImpl, url, Object.assign({ signal: signalState.controller.signal }, init), {
-        consume: async (response) => {
-          const payload = parseJsonText(await response.text(), '会话');
-          if (!response.ok) throw new Error(httpErrorLabel(response.status, payload, '会话'));
-          const error = payloadError(payload, '会话');
-          if (error) throw error;
-          return responseData(payload);
-        },
+        consume: async (response) => responseData(await readJsonPayload(response, '会话')),
         // Writes that open a conversation must not be queued behind a long cooldown.
         maxWaitMs: 0,
       });
@@ -343,11 +347,7 @@ async function fetchGrowthTodayActive(accessToken, options = {}) {
       signal: controller.signal,
     }, {
       consume: async (response) => {
-        const text = await response.text();
-        const payload = parseJsonText(text, '成长活跃');
-        if (!response.ok) throw new Error(httpErrorLabel(response.status, payload, '成长活跃'));
-        const error = payloadError(payload, '成长活跃');
-        if (error) throw error;
+        const payload = await readJsonPayload(response, '成长活跃');
         const today = payload.data && typeof payload.data === 'object' ? payload.data.today : null;
         if (!today || typeof today !== 'object') throw new Error('成长活跃接口缺少 data.today');
         return {
@@ -379,14 +379,7 @@ async function fetchGrowthStreak(accessToken, options = {}) {
       method: 'GET', redirect: 'error', signal: controller.signal,
       headers: requestHeaders(apiHost, accessToken, { referer: `${apiHost}/profile/growth-center` }),
     }, {
-      consume: async (response) => {
-        const payload = parseJsonText(await response.text(), '成长活跃');
-        if (!response.ok) throw new Error(httpErrorLabel(response.status, payload, '成长活跃'));
-        if (payload && payload.code !== undefined && payload.code !== null && payload.code !== 0) {
-          throw new Error(payload.msg || payload.message || `成长活跃接口 code=${payload.code}`);
-        }
-        return responseData(payload);
-      },
+      consume: async (response) => responseData(await readJsonPayload(response, '成长活跃')),
     });
     const days = data && data.streak && data.streak.days;
     if (!Number.isSafeInteger(days) || days < 0) throw new Error('成长活跃接口缺少有效连续天数');
@@ -453,8 +446,9 @@ async function claimGrowthStreakReward(accessToken, tier, options = {}) {
       body: JSON.stringify({ tier: key, client_token: clientToken }),
     }, {
       consume: async (response) => {
-        const payload = parseJsonText(await response.text(), '连续登录奖励');
+        const text = await response.text();
         if (!response.ok) {
+          const payload = tryParseJson(text);
           const message = String(payload && (payload.msg || payload.message) || `连续登录奖励接口 HTTP ${response.status}`);
           const error = upstreamError(response.status, 0, message);
           // 409 means this tier was already redeemed in the current window. CN
@@ -463,6 +457,7 @@ async function claimGrowthStreakReward(accessToken, tier, options = {}) {
           error.duplicate = response.status === 409;
           throw error;
         }
+        const payload = parseJsonText(text, '连续登录奖励');
         if (payload && payload.code !== undefined && payload.code !== null && payload.code !== 0) {
           const error = upstreamError(0, 0, payload.msg || payload.message || `连续登录奖励接口 code=${payload.code}`);
           error.status = response.status;
@@ -558,12 +553,15 @@ function createGrowthTodayActiveCache(load, options = {}) {
     }).catch((error) => {
       const cooldownUntil = error && error.rateLimited && error.retryAt ? Number(error.retryAt) : 0;
       const expiresAt = cooldownUntil > 0 ? Math.max(now() + failTtlMs, cooldownUntil) : now() + failTtlMs;
+      const errorMessage = String(error && error.message || '今日活跃查询失败');
+      const errorDetail = formatFetchFailure(error);
       const failure = {
         ok: false,
         status: 'unavailable',
         expired: !!(error && error.expired),
         rateLimited: !!(error && error.rateLimited),
-        error: String(error && error.message || '今日活跃查询失败').slice(0, 160),
+        error: errorMessage.slice(0, 160),
+        ...(errorDetail !== errorMessage ? { errorDetail: errorDetail.slice(0, 240) } : {}),
         fetchedAt: startedAt,
         ...(error && error.retryAfterMs ? { retryAfterMs: error.retryAfterMs } : {}),
         ...(cooldownUntil > 0 ? { retryAt: cooldownUntil } : {}),

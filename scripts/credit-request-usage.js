@@ -1,5 +1,8 @@
 'use strict';
 
+const { annotateFetchError } = require('./fetch-diagnostics.js');
+const { runGated } = require('./startup-gate.js');
+
 const DEFAULT_PAGE_SIZE = 100;
 const DEFAULT_MAX_PAGES = 100;
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
@@ -94,32 +97,43 @@ async function fetchUsagePage(options) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
   try {
-    const response = await fetchImpl(`${apiHost}/billing/meter/get-user-request-usage`, {
-      method: 'POST',
-      headers: {
-        accept: 'application/json, text/plain, */*',
-        'content-type': 'application/json',
-        'x-client-platform': 'web',
-        origin: apiHost,
-        referer: `${apiHost}/profile/plans-usage`,
-        authorization: `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify({
-        startTime: formatLocalDateTime(startTime),
-        endTime: formatLocalDateTime(endTime),
-        pageNum,
-        pageSize,
-      }),
-      signal: controller.signal,
-    });
+    const startedAt = Date.now();
+    let response;
+    try {
+      response = await runGated(() => fetchImpl(`${apiHost}/billing/meter/get-user-request-usage`, {
+        method: 'POST',
+        headers: {
+          accept: 'application/json, text/plain, */*',
+          'content-type': 'application/json',
+          'x-client-platform': 'web',
+          origin: apiHost,
+          referer: `${apiHost}/profile/plans-usage`,
+          authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          startTime: formatLocalDateTime(startTime),
+          endTime: formatLocalDateTime(endTime),
+          pageNum,
+          pageSize,
+        }),
+        signal: controller.signal,
+      }));
+    } catch (error) {
+      throw annotateFetchError(error, { attempt: 1, attempts: 1, durationMs: Date.now() - startedAt });
+    }
     const text = await response.text();
+    if (!response.ok) {
+      let payload = null;
+      try { payload = JSON.parse(text); } catch (_) {}
+      const detail = payload && (payload.msg || payload.message || payload.error);
+      throw new Error(`官方用量接口 HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+    }
     let payload;
     try {
       payload = JSON.parse(text);
     } catch (_) {
       throw new Error('官方用量接口返回了无法解析的数据');
     }
-    if (!response.ok) throw new Error(`官方用量接口 HTTP ${response.status}`);
     if (payload.code !== 0 && payload.code !== undefined && payload.code !== null) {
       throw new Error(payload.msg || `官方用量接口 code=${payload.code}`);
     }

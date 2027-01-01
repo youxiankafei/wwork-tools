@@ -1,5 +1,8 @@
 'use strict';
 
+const { annotateFetchError, formatFetchFailure } = require('./fetch-diagnostics.js');
+const { runGated } = require('./startup-gate.js');
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function normalizeTimestamp(value) {
@@ -51,19 +54,23 @@ async function refreshAuthToken(auth, options = {}) {
 
   let response;
   let payload;
+  const startedAt = Date.now();
   try {
-    response = await fetchImpl(`${apiHost}/v2/plugin/auth/token/refresh`, {
+    response = await runGated(() => fetchImpl(`${apiHost}/v2/plugin/auth/token/refresh`, {
       method: 'POST',
       headers,
       body: '{}',
-    });
+    }));
     try {
       payload = await response.json();
     } catch (_) {
       payload = {};
     }
   } catch (error) {
-    return { ok: false, auth: original, error: error && error.message ? error.message : '刷新请求失败' };
+    annotateFetchError(error, { attempt: 1, attempts: 1, durationMs: Date.now() - startedAt });
+    const message = error && error.message ? error.message : '刷新请求失败';
+    const detail = formatFetchFailure(error);
+    return { ok: false, auth: original, error: message, ...(detail !== message ? { errorDetail: detail } : {}) };
   }
 
   const code = payload && typeof payload.code === 'number' ? payload.code : null;

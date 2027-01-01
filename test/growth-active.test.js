@@ -51,6 +51,13 @@ test('HTTP 非 ok 抛错', async () => {
   );
 });
 
+test('HTTP 非 ok 且响应不是 JSON 时按状态码报错，不报数据无法解析', async () => {
+  await assert.rejects(
+    fetchGrowthTodayActive('tok', { fetchImpl: mockFetch('<html>login</html>', { ok: false, status: 401 }) }),
+    /HTTP 401/
+  );
+});
+
 test('无法解析的 JSON 抛错', async () => {
   await assert.rejects(
     fetchGrowthTodayActive('tok', { fetchImpl: mockFetch('not-json') }),

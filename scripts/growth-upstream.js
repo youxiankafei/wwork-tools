@@ -1,5 +1,8 @@
 'use strict';
 
+const { annotateFetchError } = require('./fetch-diagnostics.js');
+const { runGated } = require('./startup-gate.js');
+
 const DEFAULT_CONCURRENCY = 2;
 const DEFAULT_MIN_INTERVAL_MS = 120;
 const DEFAULT_RETRY_BASE_MS = 15000;
@@ -186,8 +189,16 @@ function createGrowthUpstreamLimiter(options = {}) {
     const retries = IDEMPOTENT_METHODS.has(method) && !requestOptions.noRateLimitRetry ? 1 : 0;
     let lastError = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
+      const startedAt = Date.now();
       try {
-        return await run(() => fetchImpl(url, init), requestOptions.consume, requestOptions);
+        return await run(() => runGated(async () => {
+          try {
+            return await fetchImpl(url, init);
+          } catch (error) {
+            annotateFetchError(error, { attempt: attempt + 1, attempts: retries + 1, durationMs: Date.now() - startedAt });
+            throw error;
+          }
+        }), requestOptions.consume, requestOptions);
       } catch (error) {
         lastError = error;
         if (error && error.rateLimited && attempt < retries && !error.cooldownOnly) {

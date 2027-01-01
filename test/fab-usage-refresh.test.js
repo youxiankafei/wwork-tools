@@ -30,7 +30,7 @@ test('积分段刷新失败不影响今日用量同步', () => {
   const src = timerSource();
   assert.match(src, /if \(result && Array\.isArray\(result\.segments\) && !result\.meterError && !result\.packageError\) accountCreditCache\.set\(uid, result\)/);
   assert.match(src, /fetchCredits\(token, account \|\| \{\}\)\.then\(/);
-  assert.match(src, /\.catch\(\(error\) => log\('\[credits\] 定时刷新积分段失败: ' \+ error\.message\)\)/);
+  assert.match(src, /\.catch\(\(error\) => log\('\[credits\] 定时刷新积分段失败: ' \+ formatFetchFailure\(error\)\)\)/);
   const usageLine = src.indexOf('syncCurrentCreditUsage(uid, token)');
   const creditLine = src.indexOf('fetchCredits(token, account');
   assert.ok(usageLine >= 0 && creditLine > usageLine);
@@ -45,8 +45,8 @@ test('切号中与身份过期的守卫仍在积分段刷新之前', () => {
 });
 
 test('daemon 行为变更后递增版本号与构建标识', () => {
-  assert.match(daemon, /const DAEMON_VERSION = '1\.2\.274';/);
-  assert.match(daemon, /const DAEMON_BUILD_ID = 'release-1\.2\.274-[^']*';/);
+  assert.match(daemon, /const DAEMON_VERSION = '1\.2\.275';/);
+  assert.match(daemon, /const DAEMON_BUILD_ID = 'release-1\.2\.275-[^']*';/);
 });
 
 test('前端 60s 轮询契约不变', () => {

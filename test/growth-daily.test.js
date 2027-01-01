@@ -370,6 +370,16 @@ test('daily progress fetch uses official account auth without leaking it in resu
   assert.equal(result.status, 'ready');
 });
 
+test('非 2xx 且响应为 HTML 时按状态码报错，不报数据无法解析', async () => {
+  await assert.rejects(
+    acceptGrowthTasks('token', ['chat_5'], {
+      apiHost: 'https://www.codebuddy.cn',
+      fetchImpl: async () => new Response('<html>login</html>', { status: 401 }),
+    }),
+    /成长任务接取接口 HTTP 401/
+  );
+});
+
 test('daily progress cache deduplicates requests and supports a forced refresh', async () => {
   let count = 0;
   const cache = createDailyProgressCache(async (uid) => ({ uid, count: ++count }), { now: () => 1000, ttlMs: 5000 });
