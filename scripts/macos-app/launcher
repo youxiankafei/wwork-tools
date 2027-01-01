@@ -1,5 +1,5 @@
 #!/bin/bash
-# WorkDaddy macOS 启动器（纯脚本 app 壳，Node.js 使用本机安装）
+# WorkDaddy macOS 启动器（纯脚本 app 壳，内置 Node.js 运行时，无需本机安装）
 set -uo pipefail
 
 PROFILE="workbuddy-cn"
@@ -51,7 +51,8 @@ PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 
 find_node() {
   local c
-  for c in "${WORKDADDY_NODE:-}" "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node "$HOME/.workbuddy/binaries/node/current/bin/node"; do
+  # 包内固定版本优先，避免本机 node 版本漂移；外部 node 仅兜底。
+  for c in "$SCRIPTS_DIR/runtime/node/node" "${WORKDADDY_NODE:-}" "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node "$HOME/.workbuddy/binaries/node/current/bin/node"; do
     if [ -n "$c" ] && [ -x "$c" ]; then printf '%s' "$c"; return 0; fi
   done
   return 1

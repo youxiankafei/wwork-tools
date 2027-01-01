@@ -166,6 +166,67 @@ chmod 644 "$APP/Contents/Resources/scripts/session-db.js" \
   "$APP/Contents/Resources/scripts/theme-patches.js"
 echo "==> 前端代码已覆盖（权限按壳原样）"
 
+# 2.5) 内置 Node.js 运行时，产物自包含，不依赖用户本机 node。
+NODE_ARCH="${ARCH:-}"
+if [ -z "$NODE_ARCH" ]; then
+  case "$(uname -m)" in
+    arm64|aarch64) NODE_ARCH="arm64" ;;
+    x86_64) NODE_ARCH="x64" ;;
+    *) echo "错误：无法识别本机架构 $(uname -m) 以选择 Node 运行时" >&2; exit 2 ;;
+  esac
+fi
+NODE_VERSION="${WORKDADDY_NODE_VERSION:-22.23.1}"
+case "$NODE_ARCH" in
+  arm64) NODE_SHA256="ef28d8fab2c0e4314522d4bb1b7173270aa3937e93b92cb7de79c112ac1fa953"; NODE_MACHO="arm64" ;;
+  x64) NODE_SHA256="b8da981b8a0b1241b70249204916da76c63573ddf5814dbd2d1e41069105cb81"; NODE_MACHO="x86_64" ;;
+  *) echo "错误：未知 Node 架构 ${NODE_ARCH}" >&2; exit 2 ;;
+esac
+NODE_ARCHIVE="node-v${NODE_VERSION}-darwin-${NODE_ARCH}.tar.gz"
+NODE_CACHE="${WORKDADDY_NODE_CACHE:-$DIR/release/.cache}"
+mkdir -p "$NODE_CACHE"
+NODE_ARCHIVE_PATH="${WORKDADDY_NODE_ARCHIVE:-$NODE_CACHE/$NODE_ARCHIVE}"
+if [ ! -f "$NODE_ARCHIVE_PATH" ]; then
+  echo "==> 下载 Node.js v${NODE_VERSION} macOS ${NODE_ARCH} 运行时"
+  curl --fail --location --http1.1 --retry 3 --retry-all-errors --silent --show-error \
+    "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_ARCHIVE}" -o "$NODE_ARCHIVE_PATH"
+fi
+if command -v shasum >/dev/null 2>&1; then
+  NODE_ACTUAL_SHA256="$(shasum -a 256 "$NODE_ARCHIVE_PATH" | awk '{print $1}')"
+else
+  NODE_ACTUAL_SHA256="$(sha256sum "$NODE_ARCHIVE_PATH" | awk '{print $1}')"
+fi
+if [ "$NODE_ACTUAL_SHA256" != "$NODE_SHA256" ]; then
+  rm -f "$NODE_ARCHIVE_PATH"
+  echo "错误：Node.js 运行时 SHA-256 不匹配，期望 ${NODE_SHA256}，实际 ${NODE_ACTUAL_SHA256}" >&2
+  exit 2
+fi
+echo "==> Node.js 运行时校验通过: ${NODE_ARCHIVE}"
+NODE_TMP="$(mktemp -d)"
+tar -xzf "$NODE_ARCHIVE_PATH" -C "$NODE_TMP" \
+  "node-v${NODE_VERSION}-darwin-${NODE_ARCH}/bin/node" \
+  "node-v${NODE_VERSION}-darwin-${NODE_ARCH}/LICENSE"
+NODE_DEST="$APP/Contents/Resources/scripts/runtime/node"
+mkdir -p "$NODE_DEST"
+cp "$NODE_TMP/node-v${NODE_VERSION}-darwin-${NODE_ARCH}/bin/node" "$NODE_DEST/node"
+cp "$NODE_TMP/node-v${NODE_VERSION}-darwin-${NODE_ARCH}/LICENSE" "$NODE_DEST/LICENSE"
+chmod 755 "$NODE_DEST/node"
+chmod 644 "$NODE_DEST/LICENSE"
+rm -rf -- "$NODE_TMP"
+BUNDLED_ARCHS="$(lipo -archs "$NODE_DEST/node" 2>/dev/null || true)"
+case " ${BUNDLED_ARCHS} " in
+  *" ${NODE_MACHO} "*) ;;
+  *) echo "错误：内置 Node 不含目标架构 ${NODE_ARCH}（实际: ${BUNDLED_ARCHS:-未知}）" >&2; exit 3 ;;
+esac
+HOST_ARCH="$(uname -m)"
+if [ "$NODE_MACHO" = "$HOST_ARCH" ]; then
+  NODE_REPORTED="$("$NODE_DEST/node" --version 2>/dev/null || true)"
+  if [ "$NODE_REPORTED" != "v${NODE_VERSION}" ]; then
+    echo "错误：内置 Node 版本不符，期望 v${NODE_VERSION}，实际 ${NODE_REPORTED:-无法执行}" >&2
+    exit 3
+  fi
+fi
+echo "==> 已内置 Node.js: $(du -h "$NODE_DEST/node" | awk '{print $1}') (${NODE_MACHO})"
+
 # 3) 打包：staging 放 WorkDaddy.app + Applications 软链，并写入固定 Finder 布局。
 STAGE="$(mktemp -d)"
 DMG_TEMP_DIR="$(mktemp -d)"

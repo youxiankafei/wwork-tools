@@ -20865,6 +20865,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-body{max-height:calc(min(78vh,660px) - 118px)}',
     // 账号页填满面板剩余空间：少量账号时登录按钮靠底部，长列表仍在列表内滚动。
     '.wbs-body:has(>[data-pane="account"].active){max-height:none;overflow:hidden}',
+    // WorkBuddy 5.14.1+ 仅开发模式启用 CDP，同时强制显示性能浮层（isDev || devToolsOpened）。
+    '.workbuddy-performance-monitor,[data-testid="performance-monitor"]{display:none !important}',
   ].join('');
   (document.head || document.documentElement).appendChild(css);
 

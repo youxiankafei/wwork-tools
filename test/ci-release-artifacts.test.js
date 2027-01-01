@@ -79,3 +79,14 @@ test('macOS CI builds both architectures in one job and uploads only when both e
   assert.equal((workflow.match(/actions\/upload-artifact@/g) || []).length, 1);
   assert.doesNotMatch(workflow, /matrix/);
 });
+
+test('macOS dmg bundles its own Node runtime and launcher prefers it', () => {
+  const launcher = read('scripts', 'macos-app', 'launcher');
+  assert.match(launcher, /for c in "\$SCRIPTS_DIR\/runtime\/node\/node" "\$\{WORKDADDY_NODE:-\}"/);
+  const build = read('scripts', 'build-mac-dmg.sh');
+  assert.match(build, /NODE_VERSION=.*22\.23\.1/);
+  assert.match(build, /ef28d8fab2c0e4314522d4bb1b7173270aa3937e93b92cb7de79c112ac1fa953/);
+  assert.match(build, /b8da981b8a0b1241b70249204916da76c63573ddf5814dbd2d1e41069105cb81/);
+  assert.match(build, /node-v\$\{NODE_VERSION\}-darwin-\$\{NODE_ARCH\}\.tar\.gz/);
+  assert.match(build, /Contents\/Resources\/scripts\/runtime\/node/);
+});
