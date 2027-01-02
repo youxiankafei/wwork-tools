@@ -140,6 +140,85 @@ test('官方用量接口非 2xx 且响应为 HTML 时按状态码报错', async 
   );
 });
 
+test('分页途中 total 变动时整轮重试一次，第二轮稳定则成功', async () => {
+  const calls = [];
+  const rows = [
+    usageRow('req-4', '2026-08-28 10:04:00'),
+    usageRow('req-3', '2026-08-28 10:03:00'),
+    usageRow('req-2', '2026-08-28 10:02:00'),
+    usageRow('req-1', '2026-08-28 10:01:00'),
+  ];
+  const fetchImpl = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push(body.pageNum);
+    const round = calls.length <= 2 ? 1 : 2;
+    const total = round === 1 ? (body.pageNum === 1 ? 3 : 4) : 4;
+    const slice = rows.slice((body.pageNum - 1) * 2, body.pageNum * 2);
+    return jsonResponse({ code: 0, data: { total, data: slice } });
+  };
+
+  const result = await fetchUsageSinceAnchor({
+    accessToken: 'secret-token',
+    apiHost: 'https://www.codebuddy.cn',
+    startTime: new Date(2026, 7, 28, 0, 0, 0),
+    endTime: new Date(2026, 7, 28, 12, 0, 0),
+    pageSize: 2,
+    fetchImpl,
+  });
+
+  assert.deepEqual(calls, [1, 2, 1, 2]);
+  assert.equal(result.total, 4);
+  assert.equal(result.pages, 2);
+  assert.deepEqual(result.records.map((row) => row.requestId), ['req-4', 'req-3', 'req-2', 'req-1']);
+});
+
+test('两轮分页 total 都变动时仍报分页总数发生变化', async () => {
+  const calls = [];
+  const fetchImpl = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push(body.pageNum);
+    const total = body.pageNum === 1 ? 3 : 4;
+    const slice = body.pageNum === 1
+      ? [usageRow('req-3', '2026-08-28 10:03:00'), usageRow('req-2', '2026-08-28 10:02:00')]
+      : [];
+    return jsonResponse({ code: 0, data: { total, data: slice } });
+  };
+
+  await assert.rejects(
+    fetchUsageSinceAnchor({
+      accessToken: 'secret-token',
+      apiHost: 'https://www.codebuddy.cn',
+      startTime: new Date(2026, 7, 28, 0, 0, 0),
+      endTime: new Date(2026, 7, 28, 12, 0, 0),
+      pageSize: 2,
+      fetchImpl,
+    }),
+    /官方用量接口分页总数发生变化/
+  );
+  assert.deepEqual(calls, [1, 2, 1, 2]);
+});
+
+test('非 total 变动错误不触发整轮重试', async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return jsonResponse({ code: 0, data: { total: 2, data: [] } }, 200);
+  };
+
+  await assert.rejects(
+    fetchUsageSinceAnchor({
+      accessToken: 'secret-token',
+      apiHost: 'https://www.codebuddy.cn',
+      startTime: new Date(2026, 7, 28, 0, 0, 0),
+      endTime: new Date(2026, 7, 28, 12, 0, 0),
+      pageSize: 2,
+      fetchImpl,
+    }),
+    /官方用量分页不完整/
+  );
+  assert.equal(calls, 1);
+});
+
 test('daemon syncs official usage only for the current account and reads cached usage for all accounts', () => {
   const daemon = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'daemon.js'), 'utf8');
   assert.match(daemon, /listDailyUsage/);

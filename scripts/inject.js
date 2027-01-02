@@ -5152,13 +5152,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         lastMessages = messageState.messages;
         lastVersion = messageState.version;
         turns = WBS_COMPAT.collectMessageNavigationTurnsFromMessages(messageState.messages);
-        hidden = turns.length <= 1;
+        // 会话页始终展示导轨，不按用户消息条数隐藏。
+        hidden = false;
         ensureRoot();
-        if (hidden) {
-          root.style.display = 'none';
-          hideTooltip(true);
-          return;
-        }
         var signature = turns.map(function (turn) { return turn.id; }).join('\u001f');
         if (signature !== renderedSignature) {
           renderedSignature = signature;
@@ -5226,11 +5222,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               (currentConversationId && String(currentConversationId) !== String(boundConversationId || ''))) {
             bindAdapter(WBS_COMPAT.findMessageNavigationAdapter(document, surface));
           }
-          if (!adapter) {
-            hidden = true;
-            if (root) root.style.display = 'none';
-            return;
-          }
+          // 切换会话时适配器可能短暂为空：保持当前展示，不在切换瞬间闪退。
+          if (!adapter) return;
           position();
           scheduleActive();
           if ((conversationChanged || scrollChanged) && resizeObserver) {

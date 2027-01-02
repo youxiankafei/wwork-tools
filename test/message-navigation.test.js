@@ -305,7 +305,8 @@ test('injected navigation rail is theme-aware, glassy, accessible, and profile a
   assert.match(inject, /WBS_COMPAT\.findMessageNavigationAdapter\(document/);
   assert.match(inject, /WBS_COMPAT\.collectMessageNavigationTurnsFromMessages\(messageState\.messages\)/);
   assert.match(inject, /messageStore\.subscribe\(/);
-  assert.match(inject, /turns\.length <= 1/);
+  assert.doesNotMatch(inject, /turns\.length <= 1/);
+  assert.match(inject, /会话页始终展示导轨/);
   assert.match(inject, /className = 'wbs-message-nav-root'/);
   assert.match(inject, /className = 'wbs-message-nav-tooltip'/);
   assert.match(inject, /aria-label/);

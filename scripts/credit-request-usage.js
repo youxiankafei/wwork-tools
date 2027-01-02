@@ -6,6 +6,8 @@ const { runGated } = require('./startup-gate.js');
 const DEFAULT_PAGE_SIZE = 100;
 const DEFAULT_MAX_PAGES = 100;
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
+const TOTAL_CHANGED_MESSAGE = '官方用量接口分页总数发生变化';
+const TOTAL_CHANGE_RETRIES = 1;
 
 function pad2(value) {
   return String(value).padStart(2, '0');
@@ -172,59 +174,76 @@ async function fetchUsageSinceAnchor(options = {}) {
   }
   if (startTime.getTime() > endTime.getTime()) throw new Error('官方用量查询时间范围无效');
 
-  const records = [];
-  let newestRequestId = '';
-  let previousRequestTime = Infinity;
-  let expectedTotal = null;
-  let fetchedRows = 0;
-  let reachedAnchor = false;
+  const fetchOnce = async () => {
+    const records = [];
+    let newestRequestId = '';
+    let previousRequestTime = Infinity;
+    let expectedTotal = null;
+    let fetchedRows = 0;
+    let reachedAnchor = false;
 
-  for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
-    const page = await fetchUsagePage({
-      accessToken,
-      apiHost,
-      startTime,
-      endTime,
-      pageNum,
-      pageSize,
-      fetchImpl,
-      requestTimeoutMs,
-    });
-    if (expectedTotal === null) expectedTotal = page.total;
-    else if (page.total !== expectedTotal) throw new Error('官方用量接口分页总数发生变化');
-    if (typeof options.onProgress === 'function') options.onProgress({
-      page: pageNum, pages: Math.max(pageNum, Math.ceil(expectedTotal / pageSize)),
-      records: fetchedRows + page.rows.length, total: expectedTotal,
-    });
-    if (!page.rows.length) {
+    for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+      const page = await fetchUsagePage({
+        accessToken,
+        apiHost,
+        startTime,
+        endTime,
+        pageNum,
+        pageSize,
+        fetchImpl,
+        requestTimeoutMs,
+      });
+      if (expectedTotal === null) expectedTotal = page.total;
+      else if (page.total !== expectedTotal) throw new Error(TOTAL_CHANGED_MESSAGE);
+      if (typeof options.onProgress === 'function') options.onProgress({
+        page: pageNum, pages: Math.max(pageNum, Math.ceil(expectedTotal / pageSize)),
+        records: fetchedRows + page.rows.length, total: expectedTotal,
+      });
+      if (!page.rows.length) {
+        if (fetchedRows >= expectedTotal) {
+          return { records, newestRequestId, total: expectedTotal, pages: pageNum, reachedAnchor };
+        }
+        throw new Error(`官方用量分页不完整: 已读取 ${fetchedRows}/${expectedTotal}`);
+      }
+
+      for (const raw of page.rows) {
+        const record = normalizeUsageRow(raw);
+        if (record.requestTime > previousRequestTime) {
+          throw new Error('官方用量记录未按时间倒序返回');
+        }
+        previousRequestTime = record.requestTime;
+        if (!newestRequestId) newestRequestId = record.requestId;
+        if (anchorRequestId && record.requestId === anchorRequestId) {
+          reachedAnchor = true;
+          break;
+        }
+        records.push(record);
+      }
+      if (reachedAnchor) {
+        return { records, newestRequestId, total: expectedTotal, pages: pageNum, reachedAnchor: true };
+      }
+      fetchedRows += page.rows.length;
       if (fetchedRows >= expectedTotal) {
-        return { records, newestRequestId, total: expectedTotal, pages: pageNum, reachedAnchor };
+        return { records, newestRequestId, total: expectedTotal, pages: pageNum, reachedAnchor: false };
       }
-      throw new Error(`官方用量分页不完整: 已读取 ${fetchedRows}/${expectedTotal}`);
     }
+    throw new Error(`官方用量分页不完整: 超过 ${maxPages} 页`);
+  };
 
-    for (const raw of page.rows) {
-      const record = normalizeUsageRow(raw);
-      if (record.requestTime > previousRequestTime) {
-        throw new Error('官方用量记录未按时间倒序返回');
+  // 翻页途中上游 total 偶发变动：整轮重试一次，仍变动才报错。
+  let firstError = null;
+  for (let attempt = 1; attempt <= TOTAL_CHANGE_RETRIES + 1; attempt++) {
+    try {
+      return await fetchOnce();
+    } catch (error) {
+      if (attempt === 1 && error && error.message === TOTAL_CHANGED_MESSAGE) {
+        firstError = error;
+        continue;
       }
-      previousRequestTime = record.requestTime;
-      if (!newestRequestId) newestRequestId = record.requestId;
-      if (anchorRequestId && record.requestId === anchorRequestId) {
-        reachedAnchor = true;
-        break;
-      }
-      records.push(record);
-    }
-    if (reachedAnchor) {
-      return { records, newestRequestId, total: expectedTotal, pages: pageNum, reachedAnchor: true };
-    }
-    fetchedRows += page.rows.length;
-    if (fetchedRows >= expectedTotal) {
-      return { records, newestRequestId, total: expectedTotal, pages: pageNum, reachedAnchor: false };
+      throw error;
     }
   }
-  throw new Error(`官方用量分页不完整: 超过 ${maxPages} 页`);
+  throw firstError;
 }
 
 module.exports = {

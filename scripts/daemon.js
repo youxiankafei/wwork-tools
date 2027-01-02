@@ -914,9 +914,10 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.271（本 fork）：打开面板批量续 token 改严格串行 + 15-60s 随机间隔，接口立即返回并后台执行。
 // 1.2.272（本 fork）：账号签到改 07:00 后执行，逐账号随机等待 15-60s，失败后 30-90 分钟随机重试，每 5 分钟检查。
 // 1.2.274（本 fork）：兼容 WorkBuddy 5.14.1 版本化主程序与开发环境变量 CDP 启动。
+// 1.2.276（本 fork）：官方用量分页途中 total 变动时整轮重试 1 次。
 // 1.2.275（本 fork）：fetch 失败日志补 cause/code/attempt/耗时；非 2xx 先判 ok；启动阶段网络探活门禁与并发上限 3。
-const DAEMON_VERSION = '1.2.275';
-const DAEMON_BUILD_ID = 'release-1.2.275-20270101-workbuddy-5142';
+const DAEMON_VERSION = '1.2.276';
+const DAEMON_BUILD_ID = 'release-1.2.276-20270102-usage-total-retry';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
